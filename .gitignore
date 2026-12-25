@@ -1,0 +1,3 @@
+# Raw artifacts and local build directories; accepted records in docs/evidence/ remain tracked.
+artifacts/
+build-*/

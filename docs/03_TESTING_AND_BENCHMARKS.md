@@ -15,8 +15,11 @@ Each phase record must include:
 - Host architecture, OS, CPU, memory, and relevant power/turbo configuration.
 - Exact test or benchmark invocation and configuration.
 - Number of tests passed, failed, skipped, and expected rejections.
-- Links or paths to logs and generated artifacts.
+- Raw log and artifact paths under the proposed gitignored `artifacts/phase-N/` convention.
+- The tracked, concise accepted summary and reproducibility record under `docs/evidence/phase-N/`, including exact commands and source/toolchain/`VineLang/vine` commit hashes.
 - Known failures separated into “introduced by this change” and “pre-existing.”
+
+**Evidence storage follows the approved OD-2 decision (2026-12-25).** Raw/generated logs, emitted `.iv` dumps, timing CSVs, sanitizer outputs, and build products belong under gitignored `artifacts/phase-N/` and stay out of diffs. Concise accepted summaries and reproducibility records belong under tracked `docs/evidence/phase-N/` and are exempt from the roadmap's raw/generated-artifact ban. `artifacts/` and `.gitignore` entries exist under the user's scoped bootstrap authorization; `docs/evidence/` is created only when accepted Phase 0 evidence exists.
 
 A skipped required test blocks the associated exit criterion. A golden file, successful C++ parse, or LLVM IR snapshot alone does not prove runtime correctness.
 
@@ -40,12 +43,13 @@ Every accepted language feature needs a valid source case that reaches the inten
 
 - Every approved scalar type and conversion.
 - Aggregates, `std::array`, nested variants, and recursive owned trees.
+- Valid allowlisted `std::unique_ptr`, `std::variant`, and `std::array` usage under the host libstdc++ or libc++, proving that opaque library implementation bodies do not trigger false-positive rejections while user template arguments and visitor callables are still checked.
 - Copyable aggregates versus non-copyable owned types.
 - Move, reinitialization after move, and rejected use-after-move.
 - Exclusive references, read-only references to copyable types, const member functions on copyable classes, non-const member functions on supported classes, and disjoint fields.
 - Multiple returns, structured branches, all supported loops, `break`, and `continue`.
 - `std::visit`, active/inactive variant cases, approved unique-pointer operations, and scope exit.
-- Templates, concepts, `constexpr`, and `consteval` after instantiation/evaluation.
+- User-written templates, concepts, `constexpr`, and `consteval` after instantiation/evaluation, with allowlisted opaque facilities handled at their type-contract boundary.
 - Explicit I/O ordering and pure function summaries.
 - Public headers compiled both by Loom and as native C++20 reference code.
 
@@ -57,6 +61,7 @@ Every forbidden construct needs a focused rejection test. At minimum:
 - Mutable globals, `static` locals, mutable static data, `thread_local`, volatile, atomics, and inline assembly.
 - Virtual functions, RTTI, exceptions, `goto`, user destructors, and unapproved special members.
 - Unsupported standard-library types and unique-pointer operations such as `get`, `release`, custom deleters, and array form.
+- Non-allowlisted `std::` symbols and invalid user-supplied template arguments, fields, lambdas, captures, callbacks, or specializations passed to allowlisted facilities; these must fail at the user source location rather than being hidden by library opacity.
 - Every alias case in the language specification, including whole-object/field and variant overlap.
 - Dynamic array indices without a disjointness proof.
 - Read-only references and const member functions on linear-only types, plus multiple uses of linear-only values or effect tokens.
@@ -86,18 +91,23 @@ Using the generated compilation database, `clangd` must parse every valid public
 
 `tests/ir_lowering/` must include focused checks for:
 
-- Standard cleanup occurring before Loom transformations.
+- Curated cleanup occurring before Loom transformations, with the exact order curated `-O3` cleanup + post-cleanup contract check → `RefToWirePair` → native candidate analysis → `LinearizeSSA` + independent net IR verifier → `ExtrinsicOutliner`.
+- The post-cleanup allowed-IR contract: approved opcodes and scalar widths, `i1` control-only legalization, rejection of odd/unapproved widths and packing, net-resident vectors, `llvm.memcpy`/`llvm.memset`, other raw-pointer intrinsics, irreducible CFGs, and unlegalized `undef`/`poison`/`freeze`.
+- Guard checks proving loop/SLP vectorization and `LoopIdiomRecognize` cannot leak unsupported constructs into net-lowered IR, while verified native-internal bodies may use a separate native pipeline.
 - `RefToWirePair` at definitions, call sites, and every normal return.
 - References removed by optimization while original metadata remains available.
 - Zero uses of erasable values producing one type-correct erasure and zero uses of non-erasable values producing a diagnostic.
 - One use producing no `δ` or `ε`.
 - Read-only borrows of copyable values preserving caller ownership through explicit duplication without an output wire.
+- A `const T&` single-field read feeding a native candidate extracting and duplicating/marshaling only the fields read when scalar extraction applies, with no whole-struct `δ` or marshaling; conservative fallbacks must expose their cost.
 - Two uses producing one duplicator and more than two producing the specified deterministic balanced tree.
 - Stable use ordering and identical output across repeated runs.
 - Rejection of multiple uses of linear-only values.
 - Branch, phi, loop-carried, early-return, and aggregate-field ownership.
+- Negative guardrails proving potentially trapping or diverging arms are not converted to eager `select`, hoisted past guards, or eagerly evaluated for `&&`, `||`, `switch`, or `std::visit`.
 - Analysis-only native candidate marking before linearization and outlining transformation afterward.
-- Native region inputs, outputs, metadata, ABI version, and profit-model rejection.
+- Loop taxonomy checks separating compile-time-bounded loops, runtime-counted terminating loops (OD-1: Phase 2/4 candidates after termination and bound proofs), and rejected potentially non-terminating/data-dependent native candidates.
+- Native region inputs, outputs, metadata, ABI version, actual port arity/shapes, marshaling plans and costs, and profit-model rejection.
 
 FileCheck patterns must test semantics and structure, not merely the presence of a pass name. `CHECK-NOT` patterns are required where accidental extra `δ`/`ε` nodes would violate the contract.
 
@@ -106,6 +116,8 @@ FileCheck patterns must test semantics and structure, not merely the presence of
 Deliberately corrupted IR must be supplied to the verifier independent of the producing pass. Cases include:
 
 - An internal wire with zero, one, or three endpoints, an undeclared free port, or a malformed declared root interface.
+- A disallowed opcode, net-resident vector, unapproved integer width or `i1` packing, `llvm.memcpy`/`llvm.memset` or another raw-pointer intrinsic, and an irreducible CFG.
+- A live net-resident `undef`/`poison`, an unlegalized `freeze`, an eager `select` with a trapping or diverging operand, or computation hoisted across a guard.
 - A non-free port with multiple wires or an agent with incorrect arity.
 - A value with zero or multiple owners on a path.
 - A duplicated `std::unique_ptr` or effect token.
@@ -149,6 +161,7 @@ The runtime corpus must cover:
 - Deep and wide aggregates, nested variants, and recursive trees.
 - Copy-versus-move behavior and recursive scope-exit erasure.
 - Data-dependent branches, loop-carried state, recursion, and early returns.
+- **Dead-branch and short-circuit divergence class:** using native C++20 termination and observable output as the oracle, cover (a) `cond ? safe : infinite_recursion()` with the recursive arm untaken, (b) guarded division or modulo by zero in an untaken arm, and (c) `&&`/`||` whose right operand would diverge, trap, or perform an effect if eagerly evaluated. Include inactive `switch` and `std::visit` arms and enforce timeouts. Verify selected-only evaluation: entirely erasable inactive structures may be removed only through approved type-directed erasure, while arms containing effect tokens or other non-erasable values must never be constructed or connected to an active evaluation path.
 - Explicit I/O and effect ordering.
 - Native extrinsic calls, argument/result ordering, ABI mismatch, and concurrent invocation in Phase 4.
 - Invalid nets and nontermination handled as distinct runtime outcomes with timeouts.
@@ -180,9 +193,9 @@ The benchmark program must answer separate questions rather than combining them 
 
 | Question | Required comparison |
 |---|---|
-| Does LLVM cleanup help? | Full Loom versus the same Loom pipeline without the standard cleanup ablation |
+| Does curated LLVM cleanup help? | Full Loom versus the same Loom pipeline without the curated cleanup ablation |
 | Do native extrinsics help? | Full Loom versus the same pipeline without extrinsic outlining |
-| Is the initial runtime competitive? | Full Loom/IVM versus functionally equivalent Vine/IVM at identical worker counts |
+| Is the initial runtime competitive? | Full Loom/IVM versus idiomatic, equivalence-reviewed Vine/IVM built from the exact same `VineLang/vine` commit at identical worker counts |
 | What does net lowering cost? | Loom versus native Clang `-O3` on the same C++20 source and input |
 | Does parallelism scale? | Each Loom/Vine configuration at 1, 2, 4, and other supported worker counts |
 | What does a future AOT runtime change? | Phase 5 AOT versus the same nets on pinned IVM |
@@ -191,7 +204,7 @@ If an ablation cannot technically be produced without changing semantics, report
 
 ## 7. Benchmark suite
 
-Use functionally equivalent implementations with identical inputs and correctness oracles. The initial suite must include:
+Shared algorithmic benchmarks use functionally equivalent implementations with identical inputs and correctness oracles; the separate Vine-native strength showcase follows Section 7.1. The initial suite must include:
 
 1. **Scalar math:** tight arithmetic kernels that exercise native outlining and floating-point/integer semantics.
 2. **Tree map/reduce:** recursive owned structures using aggregates, variants, and unique ownership.
@@ -199,6 +212,14 @@ Use functionally equivalent implementations with identical inputs and correctnes
 4. **Dataflow:** staged transformations with explicit pure data dependencies.
 5. **Control-heavy ownership:** branches and loops that stress `δ`/`ε`, wire pairs, and path-sensitive linearity.
 6. **Effect ordering:** a small ordered-I/O workload used for correctness and overhead, not as a pure parallel speedup claim.
+7. **Vine-native strength:** at least one idiomatic workload showcasing Vine features such as difference lists or `~T` inverse-wire patterns, alongside the shared algorithmic benchmarks rather than replacing them.
+
+### 7.1 Vine baseline fairness
+
+- Pin the Vine compiler, Ivy emitter, IVM runtime, and Loom's comparison runtime to the **exact same `VineLang/vine` commit**, and record that hash in the accepted evidence record.
+- Write Vine baselines idiomatically. Artificially crippled C-style translations, disabled idiomatic optimizations, or intentionally awkward data structures are not valid baselines.
+- Freeze and review baseline source, algorithmic equivalence, inputs, outputs, worker counts, and configurations **before examining any timings**. Later baseline changes require a new pre-registration and fresh measurements.
+- Report the Vine-native strength workload separately. Include it in any geometric-mean aggregate only if that inclusion and the fairness of the comparison were pre-registered; do not use a showcase to imply a general win.
 
 For every C++20/Vine pair, record algorithmic equivalence, input sizes, output validation, memory constraints, and any unavoidable implementation differences. Do not compare different algorithms and attribute the difference to the compiler.
 
@@ -208,7 +229,7 @@ Report at least small, medium, and large inputs where relevant. Include compilat
 
 The following is the default protocol for Phase 4 and later. Any change must be recorded before examining the affected results.
 
-1. **Pre-register:** freeze benchmark source, inputs, configurations, worker counts, primary metric, and claim thresholds before unblinded timing.
+1. **Pre-register:** freeze benchmark source, idiomatic Vine baseline equivalence, the exact shared `VineLang/vine` commit, inputs, configurations, worker counts, primary metric, aggregate inclusion rules, and claim thresholds before unblinded timing.
 2. **Match the environment:** use the same host, power state, background-load policy, input, and worker count for paired Loom and Vine runs.
 3. **Warm up:** perform at least 5 warm-up runs per configuration after building; discard them.
 4. **Repeat:** collect at least 30 measured runs per configuration and input size. Randomize or interleave configuration order to reduce drift bias.
@@ -216,7 +237,7 @@ The following is the default protocol for Phase 4 and later. Any change must be 
 6. **Summarize:** report median and mean runtime, dispersion, minimum/maximum or percentiles, and a 95% bootstrap confidence interval for paired speed ratios.
 7. **Aggregate carefully:** use the geometric mean of per-benchmark speed ratios for a suite-level summary and always publish per-benchmark results alongside it. For the suite-level interval, bootstrap the paired observations, recompute the geometric mean for each resample, and report the resulting 95% interval.
 8. **Check correctness first:** discard no slow outlier merely because it is slow; investigate crashes, wrong outputs, thermal throttling, and external interference separately and disclose exclusions.
-9. **Retain raw data:** publish raw timings, environment details, commands, toolchain identities, and analysis methods with the report.
+9. **Retain raw data:** keep raw timings, environment details, commands, toolchain identities, and analysis methods under `artifacts/phase-N/`; reference them from the concise accepted report in `docs/evidence/phase-N/`. Any broader publication of raw data is a separate review decision, not a reason to commit generated artifacts.
 
 No fast-math, different algorithm, reduced input, or hidden precomputation is permitted to improve one side unless it is present in all relevant configurations and allowed by the language semantics.
 
@@ -238,7 +259,7 @@ If the result is mixed or the interval includes `1.00×`, the approved statement
 
 ### 9.2 Factor-specific claims
 
-- “LLVM cleanup improves performance” requires the cleanup ablation to show a positive speed ratio whose 95% interval excludes `1.00×` on the targeted suite.
+- “Curated LLVM cleanup improves performance” requires the cleanup ablation to show a positive speed ratio whose 95% interval excludes `1.00×` on the targeted suite.
 - “Native extrinsics improve performance” requires the equivalent outlining ablation result.
 - “Parallel execution scales” requires per-worker-count results and overhead analysis; one fast parallel run is insufficient.
 - “Native AOT is lock-free” requires the Phase 5 design evidence, not a benchmark.
@@ -257,7 +278,9 @@ A broader claim that Loom is “easier than Vine” requires a controlled user s
 |---|---|---|
 | Restricted C++20 and clean diagnostics | Positive/negative frontend matrix and diagnostic assertions | 1 |
 | Alias-free references and `(in, out)` lowering | Alias matrix plus `RefToWirePair` FileCheck and runtime tests | 1–2 |
-| LLVM optimization before nets | Recorded pass order and cleanup ablation | 2, 4 |
+| Curated LLVM optimization before nets | Recorded pass order, allowed-IR contract, and cleanup ablation | 2, 4 |
+| Opaque-builtin standard-library boundary | Host-library positive tests and invalid-user-argument negative tests | 1 |
+| Guarded dead branches and short-circuiting | IR guardrails plus termination/output differential tests | 2–3 |
 | Strict linearity with explicit `δ`/`ε` | Independent verifier, corrupted-IR tests, path-sensitive runtime corpus | 2–3 |
 | Move as wire transfer and RAII as erasure | Focused IR checks plus ownership/tree execution tests | 2–3 |
 | Variant and unique ownership lowering | Nested variant/tree differential tests | 1–3 |
@@ -265,8 +288,9 @@ A broader claim that Loom is “easier than Vine” requires a controlled user s
 | Coarse-grained native extrinsics | Custom IVM execution, FFI safety, concurrency stress, outlining ablation | 4 |
 | Automatic parallel execution | Sequential/parallel differential corpus and worker scaling | 4 |
 | Faster than Vine | Pre-registered equivalent suite, confidence intervals, full disclosure | 4 |
+| Fair Vine baseline | Identical upstream commit, idiomatic source, frozen equivalence review, and Vine-native strength coverage | 4 |
 | Future lock-free AOT runtime | Differential parity, progress/reclamation argument, sanitizers, benchmarks | 5 |
 
 ## 11. Documentation-only verification for this baseline
 
-For the current planning change, verification is limited to checking that the five requested Markdown files exist, cross-references resolve, phase numbering and pass order agree, and no implementation or build files were created. There is no compiler, test runner, or benchmark binary to execute yet.
+For the current planning change, verification is limited to documentation content, cross-reference resolution, phase numbering and curated pass order, allowed-IR and guarded-evaluation consistency, loop-taxonomy and evidence-path consistency, preserved Phase 0 gate status, and inspection of the uncommitted diff and unchanged `HEAD`. No implementation, build, test-harness, script, runtime-spike, artifact-directory, or `.gitignore` files were created. There is no compiler, test runner, or benchmark binary to execute yet.

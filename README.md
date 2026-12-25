@@ -14,14 +14,21 @@ The documents are normative in the following order:
 
 1. [`docs/00_LANGUAGE_SPEC.md`](docs/00_LANGUAGE_SPEC.md) — accepted C++20 subset, ownership and aliasing rules, diagnostics, and source-to-net semantics.
 2. [`docs/01_ARCHITECTURE.md`](docs/01_ARCHITECTURE.md) — compiler passes, intermediate representations, Ivy/IVM integration, native extrinsics, and runtime contracts.
-3. [`docs/02_ROADMAP.md`](docs/02_ROADMAP.md) — phase dependencies, deliverables, and objective exit criteria.
+3. [`docs/02_ROADMAP.md`](docs/02_ROADMAP.md) — phase dependencies, deliverables, objective exit criteria, review checkpoints, and session handoffs.
 4. [`docs/03_TESTING_AND_BENCHMARKS.md`](docs/03_TESTING_AND_BENCHMARKS.md) — correctness evidence, differential testing, performance methodology, and claim rules.
 
 If these documents disagree, the language specification defines source behavior, the architecture defines compiler contracts, and the roadmap defines phase completion. A change that alters any contract must update all affected documents in the same change.
 
+## Phased work and commit ownership
+
+- Work is divided into Phases 0–5 in the roadmap. Every phase is a **review checkpoint** and the default boundary between work sessions.
+- **The user alone creates or amends Git commits.** Agents must leave all changes uncommitted and must not rebase, amend, or rewrite history.
+- At each checkpoint, the agent supplies the changed files, verification evidence, open criteria, decisions, and a session-handoff note. The user reviews the diff, creates any commit personally, and explicitly approves the next phase.
+- The project-level `AGENTS.md` carries these rules into future sessions.
+
 ## Why Loom can differ from a direct Vine implementation
 
-1. **Optimize before net lowering.** Clang and LLVM 23.1 `-O3` cleanup removes dead code, temporary aggregates, redundant scalar work, and inlineable call overhead before interaction-net construction.
+1. **Optimize before net lowering.** A curated Clang and LLVM 23.1 `-O3` cleanup removes dead code, temporary aggregates, redundant scalar work, and inlineable call overhead before interaction-net construction, subject to the post-cleanup allowed-IR contract.
 2. **Use native code where it is strongest.** Pure, non-allocating scalar leaf regions and eligible tight math loops can become atomic native extrinsics. Interaction nets remain responsible for coarse-grained trees, divide-and-conquer, and dataflow.
 3. **Make C++ ownership do real work.** `std::move` transfers a wire; scope exit lowers approved resource destruction to erasers; exclusive `T&` parameters become `(in, out)` wire pairs; `std::variant` and `std::unique_ptr` become tagged constructors and owned net structure.
 
@@ -34,10 +41,10 @@ C++20 subset
     │  Clang LibTooling: subset, effects, ownership, and alias checks
     ▼
 Clang AST → LLVM 23.1 IR
-    │  standard -O3 scalar/aggregate cleanup
+    │  curated -O3 cleanup + post-cleanup IR contract check
     │  RefToWirePair
     │  ExtrinsicOutliner candidate analysis (analysis only)
-    │  LinearizeSSA
+    │  LinearizeSSA + independent net IR verifier
     │  ExtrinsicOutliner region transformation
     ▼
 Verified linear net IR
@@ -49,11 +56,12 @@ Pure native regions use the C ABI bridge planned for `src/runtime_ffi/`; their i
 
 ## Planned repository layout
 
-Only the Markdown files in this change exist now. The remaining entries are the approved target layout, not a statement that those files or directories have been created.
+The current project contains documentation and working-agreement files only. The remaining entries are the approved target layout, not a statement that those files or directories have been created.
 
 ```text
 Loom/
 ├── README.md
+├── AGENTS.md                    # phased-work and user-owned-commit rules
 ├── docs/
 │   ├── 00_LANGUAGE_SPEC.md
 │   ├── 01_ARCHITECTURE.md
@@ -80,7 +88,7 @@ Loom/
 ## Toolchain and upstream baseline
 
 - Input language: C++20, with `-fno-exceptions -fno-rtti` and the additional restrictions in the language specification.
-- Compiler libraries: Clang/LLVM **23.1**, pinned before implementation.
+- Compiler libraries: Clang/LLVM **23.1**, pinned before implementation. Phase 0 must record whether prebuilt development packages, including Clang LibTooling headers and libraries, are available on the target host; a source build requires an approximate disk, RAM, and build-time budget before compilation starts.
 - Initial target: Ivy and IVM from a **commit-pinned** `VineLang/vine` submodule. The emitter must target that commit's grammar and interaction rules rather than a moving `main` branch.
 - Later target: a dedicated AOT C or Rust runtime, selected only after Phase 4 measurements and a Phase 5 design review.
 
@@ -88,4 +96,4 @@ Upstream references: [Ivy overview](https://vine.dev/docs/ivy-ivm/ivy), [interac
 
 ## Current implementation gate
 
-Implementation may start only after the Phase 0 exit criteria in the roadmap are met. In particular, the team must pin the toolchain and Ivy/IVM commit, demonstrate a minimal upstream Ivy program, and record whether the pinned IVM can execute Loom-defined native extrinsics. Until then, this repository intentionally contains planning documentation only.
+Implementation may start only after the pre-Phase-0 execution OD approvals are recorded, the Phase 0 exit criteria in the roadmap are met, and the user accepts the Phase 0 review. In particular, the team must pin the toolchain and Ivy/IVM commit, demonstrate a minimal upstream Ivy program, and record pinned-commit port-arity, calling-convention, thread-safety, marshaling, and custom-extrinsic feasibility rather than assuming support. Until then, this repository intentionally contains planning documentation only.

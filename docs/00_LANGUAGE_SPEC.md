@@ -23,11 +23,22 @@ Loom is not a full C++ compiler. Unsupported constructs MUST produce a source-lo
 
 1. Input is standard C++20 source translated with Clang using `-std=c++20 -fno-exceptions -fno-rtti`.
 2. The initial vertical slice compiles one translation unit plus its headers. Multi-translation-unit linking is deferred; it must not be implied by acceptance of a single translation unit.
-3. Templates, concepts, `constexpr`, and `consteval` are checked after Clang instantiation and constant evaluation. Only the resulting specialized constructs must conform.
+3. User-written templates, concepts, `constexpr`, and `consteval` are checked after Clang instantiation and constant evaluation. Only the resulting specialized constructs must conform. Allowlisted opaque facilities follow the boundary in Section 2.1 rather than recursively exposing standard-library implementation bodies to user-code rules.
 4. Approved headers must remain valid C++20 for Clang and `clangd`. Loom-specific diagnostics are produced by the Loom driver; custom `clangd` diagnostic integration is not assumed in the initial phases.
 5. The compiler may assume that defined native C++20 executions do not invoke undefined behavior. It MUST NOT enable fast-math or otherwise strengthen floating-point assumptions without a specification change.
 6. Loom does not prove termination. A nonterminating source computation may produce a net that never reaches normal form.
-7. Approved standard-library facilities are a semantic boundary. User expressions and user-defined specializations must conform, but the internal implementation of an approved facility such as `std::variant` or `std::unique_ptr` is not recursively rejected for using raw pointers or other forbidden implementation details. Loom MUST provide an explicit semantic model for every approved operation; this exemption does not approve additional user-facing operations.
+7. Approved standard-library facilities are a semantic boundary defined by the Opaque-Builtin Boundary below. This exemption does not approve additional user-facing operations or user-written specializations.
+
+### 2.1 Opaque-Builtin Boundary
+
+The frontend uses an explicit, versioned allowlist for approved `std::` symbols and Loom public-header symbols from `core.hpp`, `tree.hpp`, and `intrinsics.hpp`. Each allowlist entry MUST record the operation's type contract, ownership class, aliasing behavior, approved template arguments, copyable/linear-only/erasable classification, purity and effects, native C++20 reference behavior, and lowering contract.
+
+- **Boundary checking:** Validate allowlisted types and operations at the call-site and type-contract boundary. Do not recursively diagnose raw pointers, placement `new`, unions, exceptions, user-provided special members, or other banned implementation details inside an allowlisted standard-library or Loom header body. Valid `std::unique_ptr`, `std::variant`, and `std::array` use must therefore not fail merely because the host libstdc++ or libc++ implementation uses those constructs internally.
+- **User code remains checked:** Recursively check user-supplied template arguments, struct fields, lambdas and captures, callbacks, call expressions, and user-written specializations passed into or used with an allowlisted facility. Examples include the `T` and default deleter of `std::unique_ptr<T>`, every `std::variant` alternative and visitor callable, and the element type and extent of `std::array`. Invalid user arguments or uses MUST fail cleanly at the user source location.
+- **No blanket standard-library exemption:** Non-allowlisted standard-library symbols remain rejected even when their headers parse successfully. Parsing a header is not evidence that its operations are approved.
+- **Public-header inventory:** Phase 1 MUST append the exact standard-library and Loom public-symbol allowlist to Section 7 before implementing the corresponding checkers. The allowlist is narrower than the set of declarations visible to Clang or `clangd`.
+
+**Decision OD-3 (approved 2026-12-25):** This boundary is implemented purely through LibTooling symbol allowlisting and semantic metadata; thin Loom wrapper headers are not used for std facilities. The decision is recorded in the roadmap's OD decision record. The checker MUST NOT silently treat every standard-library or public-header body as opaque.
 
 ## 3. Type system
 
@@ -103,7 +114,7 @@ User-defined destructors and arbitrary RAII side effects are deferred. Loom MUST
 ### 5.1 Parameter mapping
 
 - An exclusive `T&` parameter is an initialized input and an output on every normal return. Its lowering is a pure `(in, out)` wire pair, whether or not the function changes the value.
-- A `const T&` parameter is a read-only input borrow for the duration of the call. In the initial subset, `T` MUST be copyable. The caller retains ownership through explicit type-directed duplication; the callee consumes or erases its independent input and has no output wire. Read-only references to linear-only types and zero-copy borrow lowering are deferred.
+- A `const T&` parameter is a read-only input borrow for the duration of the call. In the initial subset, `T` MUST be copyable. The caller retains ownership through explicit type-directed duplication under Section 4.2. At approved native-candidate boundaries only, Architecture Section 5.4 requires field-sensitive scalarization when applicable rather than automatic whole-struct materialization; ordinary net borrows follow Section 4.2. The callee consumes or erases its independent input and has no output wire. Read-only references to linear-only types and zero-copy borrow lowering are deferred.
 - Reference parameters may not escape through returns, fields, captures, globals, or native calls.
 - For a non-const member function, `this` is an exclusive borrow; for a const member function, it is read-only. The same overlap rules apply to the object expression. The copyable-only restriction also applies to the implicit object parameter: const member functions on linear-only classes are rejected and deferred, while non-const member functions may use an exclusive borrow of a supported linear-only class.
 
@@ -133,6 +144,7 @@ Mutation is permitted only through an owned local or an exclusive borrow. Read-o
 5. `std::variant` access lowers to tagged case structure. `std::visit` requires supported pure callables and a consistent result type. Accessing an inactive alternative with `std::get` is outside defined Loom behavior; no exception is implied.
 6. Approved `std::unique_ptr` dereference is an exclusive borrow of the pointee. Alias rules apply to the pointee and all other arguments. Allocation through approved construction lowers to net structure, not user-visible `malloc`.
 7. Recursion is allowed but not guaranteed to terminate. Native outlining must not change recursion, floating-point, or observable-effect semantics.
+8. Conditional expressions, `if`/`else`, `switch`, `std::visit`, `&&`, and `||` preserve C++20 guarded evaluation: unselected arms and unused right-hand operands are not evaluated. Potentially divergent, trapping, or effectful computation in an untaken arm must remain guarded and must not be speculated, hoisted across the condition, or folded into eager `select`. An inactive arm containing an effect token or another non-erasable value must never be constructed or connected to an active evaluation path; it must not be created only to erase later. Section 5.8 of the architecture specification defines the lowering and verification contract.
 
 ## 7. Approved headers and intrinsics
 
@@ -142,7 +154,7 @@ The planned public headers have strict roles:
 - `inet/tree.hpp`: value-semantic tree conveniences expressed solely with approved aggregates, variants, and owned nodes.
 - `inet/intrinsics.hpp`: explicit compiler operations and effectful I/O, including their ownership and ordering contracts.
 
-No public operation is conformant until this specification records its signature, purity, ownership behavior, native C++20 reference behavior, and lowering. In particular, `@inet.erase` and `@inet.dup` are compiler-level operations, not permission for user code to duplicate linear-only values. Phase 1 MUST add the initial public API inventory to this section before implementing those headers.
+No public operation is conformant until this specification records its signature, purity, ownership behavior, native C++20 reference behavior, and lowering. In particular, `@inet.erase` and `@inet.dup` are compiler-level operations, not permission for user code to duplicate linear-only values. Phase 1 MUST add the initial public API inventory and the exact Opaque-Builtin Boundary allowlist from Section 2.1 to this section before implementing those headers or checkers.
 
 ## 8. Diagnostics and tooling
 
@@ -161,11 +173,11 @@ No public operation is conformant until this specification records its signature
 | Multiple uses of a copyable net value | Explicit balanced `@inet.dup` (`δ`) tree after copy semantics are made explicit |
 | Multiple uses of a linear-only value | Diagnostic; never implicit duplication |
 | Exclusive `T&` | `(in, out)` value wires with exactly one output on each return path |
-| `const T&` | Read-only input borrow of copyable `T`; explicit duplication preserves caller ownership and no output wire is added |
+| `const T&` | Read-only input borrow of copyable `T`; Section 4.2 duplication preserves caller ownership, with mandatory field-sensitive scalarization at approved native boundaries when applicable, and no output wire is added |
 | Scope exit for approved owned types | Type-directed erasure/destruction |
-| `std::variant` | Tagged constructor and case interaction structure |
+| `std::variant` | Tagged constructor and case interaction structure; `std::visit` evaluates only the active alternative's callable |
 | `std::unique_ptr<T>` | Unique owned net node; move transfers it and destruction erases it |
-| Structured control flow | Explicit branch selection and path-correct ownership |
+| Structured control flow | Explicit guarded branch selection, non-evaluation of untaken arms, no construction of inactive non-erasable content, and path-correct ownership |
 | Eligible pure scalar region | Native extrinsic with explicit linear inputs/outputs; otherwise net lowering |
 
 The architecture specification defines the verification of these contracts. A successful C++ parse alone is never evidence of conformance.
