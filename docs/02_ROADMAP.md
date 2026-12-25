@@ -18,22 +18,23 @@ This roadmap is dependency-based rather than date-based. A phase is complete onl
 
 This section is the authoritative OD decision record. Each decision below was presented to the user in the Orchestrator startup review on 2026-12-25 and approved explicitly; the approvals are recorded here before any Phase 0 execution work begins.
 
-- **OD-1 — Runtime-counted terminating loop outlining: DECIDED (target after proofs).** Loops with a runtime bound, an explicit bound invariant, and a pure scalar body are targeted in Phase 2/4 after termination and bound proofs. Until those proofs exist, only compile-time-bounded loops are eligible for outlining; potentially non-terminating or data-dependent loops without a proven bound remain rejected.
+- **OD-1 — Runtime-counted terminating loop outlining: DECIDED (target after proofs) — SUPERSEDED by PD-1 (2026-12-25).** This decision concerned outlining loops to native code; with the pure-nets decision there is no outlining, so the question is moot. All loops lower to interaction nets under the language rules.
 - **OD-2 — Evidence storage layout: DECIDED (confirm split as-is).** Raw/generated artifacts live in gitignored `artifacts/phase-N/`; concise accepted summaries and reproducibility records live in tracked `docs/evidence/phase-N/`. Reconciliation: the earlier `artifacts/` bootstrap and `.gitignore` entries were created under the user's scoped authorization before this approval, superseding the older wait-for-approval wording formerly in the evidence-convention section; `docs/evidence/` is created only when accepted Phase 0 evidence exists. The control plane (`artifacts/orchestration/` STATE/BOARD/LEASES, reviews, patches) remains gitignored and host-local — no tracked control-plane exception was requested; patch review is direct via patch file, `git apply --check`, and verifier evidence.
 - **OD-3 — Opaque-builtin implementation: DECIDED (pure LibTooling allowlisting).** Opaque `std::` and public-header symbols are handled through an exact LibTooling symbol allowlist with semantic metadata (ownership, aliasing, effects, approved template arguments) validated at call sites and type contracts; no thin Loom wrapper headers are required for std facilities. User code, template arguments, fields, lambdas, callbacks, and specializations remain fully checked; non-allowlisted `std::` symbols are rejected.
+- **PD-1 — Pure interaction nets only: DECIDED (user, 2026-12-25).** Loom lowers programs to pure interaction nets only, like Vine: no Loom-defined native code regions, no outlining pass (`ExtrinsicOutliner` removed), no `runtime_ffi` C ABI bridge, no custom-extrinsic integration path. Emitted Ivy uses only the pinned IVM's built-in primitives (scalar arithmetic, I/O), exactly as Vine does. This supersedes the hybrid design and moots OD-1; the Phase 0 custom-extrinsic feasibility report and the earlier runner-crate approval are retained as reference knowledge but their integration path is withdrawn. The objective of maximum speedup vs idiomatic Vine remains a **Phase 4 measurement objective, not a claim** — pure nets may or may not win, and negative results must be reported honestly. Any future change to this policy requires a specification and roadmap change with explicit user approval.
 
-No associated implementation, toolchain build, runtime spike, or evidence-directory creation may begin under an unapproved policy; with these decisions recorded, the pre-Phase-0 execution gate is satisfied **once the user creates the personal commit** accepting this baseline. The physical extrinsic hook, port shapes, and marshaling mechanism remain Phase 0 investigations and must not be preselected without the pinned-commit report.
+No associated implementation, toolchain build, runtime spike, or evidence-directory creation may begin under an unapproved policy; with these decisions recorded, the pre-Phase-0 execution gate is satisfied **once the user creates the personal commit** accepting this baseline. Phase 0 is complete (accepted 2026-12-25); PD-1 governs all subsequent phases.
 
 ## Status summary
 
 | Phase | Scope | Current status | Required review handoff |
 |---|---|---|---|
-| 0 | Specification, toolchain pin, upstream feasibility | Documentation baseline written; OD-1/2/3 decided 2026-12-25; pins and spikes pending user's personal commit and Phase 0 execution approval | Toolchain package/build budget, scalar/upstream pins, Ivy spike log, and port-arity/marshaling feasibility report |
+| 0 | Specification, toolchain pin, upstream feasibility | **Complete — accepted by user 2026-12-25** (with scalar clarifications recorded in `docs/evidence/phase-0/`); pending user's personal Phase 0 commit; Phase 1 not started (requires separate explicit approval) | Toolchain package/build budget, scalar/upstream pins, Ivy spike log, and feasibility report (custom-extrinsic study retained as reference; integration path superseded by PD-1) |
 | 1 | C++20 frontend and public headers | Not started; intentionally no implementation in this change | Diagnostic catalog, opaque-builtin allowlist, API inventory, host-standard-library tests, and `clangd` result |
-| 2 | LLVM middle-end and linear net IR | Not started | Curated-pass/IR-contract FileCheck, guarded-evaluation, linearity, field-selection, loop-taxonomy, and outliner reports |
-| 3 | Sequential Ivy/IVM vertical slice | Not started | Deterministic Ivy, parser/IVM logs, dead-branch differentials, and native differential report |
-| 4 | Parallel IVM, custom native extrinsics, optimization validation | Not started | Parallel/FFI/marshaling evidence and frozen idiomatic-Vine benchmark/ablation report |
-| 5 | Dedicated AOT native runtime | Future; requires a separate design review | AOT decision record, differential/sanitizer evidence, and progress/reclamation argument |
+| 2 | LLVM middle-end and linear net IR | Not started | Curated-pass/IR-contract FileCheck, guarded-evaluation, linearity, and field-selection reports |
+| 3 | Sequential Ivy/IVM vertical slice | Not started | Deterministic Ivy, parser/IVM logs, dead-branch differentials, and native C++20 differential report |
+| 4 | Parallel IVM and measured optimization | Not started | Parallel correctness evidence and frozen idiomatic-Vine benchmark/ablation report |
+| 5 | Dedicated AOT net runtime | Future; requires a separate design review | AOT decision record, differential/sanitizer evidence, and progress/reclamation argument |
 
 ## Cross-phase definition of done
 
@@ -74,7 +75,7 @@ This convention is approved (OD-2, 2026-12-25). `artifacts/` and the `.gitignore
 - The approved scalar widths and their Ivy/IVM encodings, including rejected widths and the treatment of `i1`, odd widths, `undef`/`poison`, and `freeze` in the post-cleanup IR contract.
 - A full `VineLang/vine` commit hash and corresponding Ivy/IVM documentation.
 - A minimal upstream Ivy parse/execute spike using that commit.
-- A written custom-native-extrinsic feasibility report, including the actual extension mechanism or the blocker and all of the following for the exact pinned commit:
+- A written custom-native-extrinsic feasibility report, including the actual extension mechanism or the blocker and all of the following for the exact pinned commit: *(delivered and accepted 2026-12-25; the integration path is **superseded by PD-1** (pure nets only) — retained as reference knowledge in `docs/evidence/phase-0/extrinsic-feasibility.md`)*
   - Supported extrinsic port arities, physical shapes, value types, and Loom scalar mappings.
   - Calling convention, concurrent-call thread-safety requirements, marshaling-storage ownership, and synchronization constraints.
   - Multi-input/multi-return packing, unpacking, and marshaling overhead for the outliner profit model.
@@ -84,18 +85,18 @@ This convention is approved (OD-2, 2026-12-25). `artifacts/` and the `.gitignore
 ### Exit criteria
 
 - [x] All five planning documents and `AGENTS.md` exist and cross-link correctly; the planning documents agree on phase numbering and pass order.
-- [ ] Clang/LLVM 23.1, the Ivy/IVM commit, and the approved scalar widths/encodings are reproducibly identified; no backend targets a moving branch or an unrecorded scalar mapping.
-- [ ] The toolchain report states whether prebuilt Clang/LLVM 23.1 development packages, including LibTooling headers and libraries, are available on the target host; any required source build has approximate disk, RAM, and build-time budgets recorded before compilation.
-- [ ] The minimal Ivy spike is parsed and executed by the pinned IVM, and its invocation is recorded.
-- [ ] The custom-extrinsic report distinguishes built-in extrinsics from Loom-defined native calls and records pinned-commit port arities/shapes, calling convention and thread safety, multi-input/multi-return marshaling overhead, and whether an existing hook or upstream IVM modifications are required.
+- [x] Clang/LLVM 23.1, the Ivy/IVM commit, and the approved scalar widths/encodings are reproducibly identified; no backend targets a moving branch or an unrecorded scalar mapping. *(Clang/LLVM 23.1.5; `VineLang/vine` @ `cf0c325834d5bf4c8d43aa36f7fb76faf2496988` approved and locked 2026-12-25; scalar mapping approved with clarifications — see `docs/evidence/phase-0/scalar-mapping.md`.)*
+- [x] The toolchain report states whether prebuilt Clang/LLVM 23.1 development packages, including LibTooling headers and libraries, are available on the target host; any required source build has approximate disk, RAM, and build-time budgets recorded before compilation. *(Prebuilt 23.1.5 dev packages incl. LibTooling confirmed installed; no source build required — `docs/evidence/phase-0/toolchain-and-pins.md`.)*
+- [x] The minimal Ivy spike is parsed and executed by the pinned IVM, and its invocation is recorded. *(Upstream `hi.iv` at `cf0c325…`: exit 0, output `Hi`, balanced 112 B/112 B, workers 0/2/4 — `docs/evidence/phase-0/toolchain-and-pins.md` §3, raw log `artifacts/phase-0/T-002/09-spike-run.log`.)*
+- [x] The custom-extrinsic report distinguishes built-in extrinsics from Loom-defined native calls and records pinned-commit port arities/shapes, calling convention and thread safety, multi-input/multi-return marshaling overhead, and whether an existing hook or upstream IVM modifications are required. *(Delivered and accepted 2026-12-25 — `docs/evidence/phase-0/extrinsic-feasibility.md`; integration path superseded by PD-1.)*
 - [x] The language specification has an initial public API inventory process and the frontend diagnostic catalog has an assigned Phase 1 deliverable.
-- [x] No performance or custom-extrinsic support claim is made without execution evidence.
+- [x] No performance claim is made without execution evidence.
 
-**Current note:** the pre-Phase-0 execution OD-1/2/3 decisions were approved by the user on 2026-12-25 and recorded in the OD decision record above. Phase 0 execution has not started: it awaits the user's personal commit accepting this baseline, then the Phase 0 toolchain/runtime pins, package availability and build budget, scalar mapping, minimal Ivy spike, and full port-arity/marshaling feasibility report remain to be executed, so Phase 0 is not complete. The documentation-related criteria above retain their prior checked state, and the latest hardening plus OD-record edits are uncommitted and await user review.
+**Current note:** Phase 0 execution ran on 2026-12-25 under tickets T-001/T-002 and was **accepted by the user on 2026-12-25** with scalar clarifications. Accepted concise records live in `docs/evidence/phase-0/` (OD-2); raw evidence remains in gitignored `artifacts/phase-0/` (host-local). Approved pins: Clang/LLVM 23.1.5 (prebuilt, incl. LibTooling — no source build required) and `VineLang/vine` @ `cf0c325834d5bf4c8d43aa36f7fb76faf2496988`; the minimal upstream Ivy spike parsed and executed at the pin (exit 0, balanced memory, workers 0/2/4). The scalar mapping is approved with clarifications (f64 boxed-linear representation with explicit `vi:f64:fork`/`vi:f64:drop` copy rules, n32 wrap/masking/sign-extension rules, u64/i64 software-pair Phase 4 note) to be folded into `docs/00_LANGUAGE_SPEC.md` §3.1 at Phase 1 via the consolidated serialized-file ticket. **PD-1 (2026-12-25): pure interaction nets only** — the custom-extrinsic feasibility report and runner-crate path are superseded and retained as reference only; the speedup-vs-Vine objective is a Phase 4 measurement, not a claim. The `third_party/vine` submodule decision is deferred to Phase 3 entry. Phase 0 is complete upon the user's personal commit of this review diff; **Phase 1 requires separate explicit user approval** (prerequisite: user installs ccache/sccache per AGENTS.md §5; a CMake `ClangConfig.cmake`/`LLVMConfig.cmake` link smoke test is drafted as the first Phase 1 task, ticket T-003 draft).
 
 ### Review checkpoint
 
-Review the pre-Phase-0 execution OD approval record, documentation diff, toolchain package availability/build budget, toolchain/scalar/upstream pins, minimal Ivy log, and port-arity/marshaling feasibility report. **Stop here for user acceptance before Phase 1.**
+Review the pre-Phase-0 execution OD approval record, documentation diff, toolchain package availability/build budget, toolchain/scalar/upstream pins, minimal Ivy log, and feasibility report (reference only under PD-1). **Stop here for user acceptance before Phase 1.**
 
 ---
 
@@ -133,7 +134,7 @@ Review the diagnostic catalog, Opaque-Builtin Boundary allowlist and OD-3 decisi
 
 ### Dependency
 
-The pre-Phase-0 execution OD-3 decision and all Phase 0 exit criteria, including toolchain/runtime identification, the minimal Ivy spike, and the custom-extrinsic feasibility report. Phase 1 does not require a working custom-extrinsic implementation, but it cannot start until the Phase 0 feasibility gates are recorded and the user accepts the Phase 0 review.
+The pre-Phase-0 execution OD-3 decision, the PD-1 pure-nets decision, and all Phase 0 exit criteria, including toolchain/runtime identification and the minimal Ivy spike. Phase 1 cannot start until the Phase 0 gates are recorded, the user accepts the Phase 0 review, and the user explicitly approves Phase 1.
 
 ---
 
@@ -141,22 +142,20 @@ The pre-Phase-0 execution OD-3 decision and all Phase 0 exit criteria, including
 
 ### Objectives
 
-Run curated LLVM cleanup, enforce the allowed post-cleanup IR and guarded-evaluation contracts, transform exclusive references, enforce linearity, identify native regions, and expose a backend-independent net IR.
+Run curated LLVM cleanup, enforce the allowed post-cleanup IR and guarded-evaluation contracts, transform exclusive references, enforce linearity, and expose a backend-independent net IR. All code lowers to nets (PD-1); there are no native regions to identify.
 
 ### Deliverables
 
-- A recorded **curated** `-O3` cleanup configuration for Clang/LLVM 23.1, including guards or disabling for loop/SLP vectorization, `LoopIdiomRecognize`, CFG-changing speculation, and native-only vectorization after outlining.
+- A recorded **curated** `-O3` cleanup configuration for Clang/LLVM 23.1, including guards or disabling for loop/SLP vectorization, `LoopIdiomRecognize`, and CFG-changing speculation.
 - An allowed post-cleanup LLVM IR contract covering approved opcodes and scalar widths, `i1` packing, odd widths, vectors, raw-pointer memory intrinsics, CFG reducibility, `undef`/`poison`/`freeze`, and guarded `select`.
 - `RefToWirePair`, including call sites, multiple returns, and metadata for references optimized away.
-- Analysis-only native candidate marking with field-level read sets, followed by `LinearizeSSA` and its independent verifier.
+- Field-level read sets (SROA) followed by `LinearizeSSA` and its independent verifier.
 - Deterministic balanced `δ` trees and type-directed `ε` insertion.
-- The three-class loop taxonomy and an extrinsic port-arity/marshaling contract linked to the Phase 0 report; runtime-counted loops are Phase 2/4 candidates per the approved OD-1 decision, gated on termination and bound proofs.
-- `ExtrinsicOutliner` transformation with native target metadata, field-selection evidence, marshaling costs, and profit-model rejection cases.
 - LLVM FileCheck tests and independent net IR verifier tests in `tests/ir_lowering/`.
 
 ### Exit criteria
 
-- [ ] FileCheck tests demonstrate the curated `-O3` cleanup + post-cleanup contract check → `RefToWirePair` → native candidate analysis → `LinearizeSSA` + independent net IR verifier → `ExtrinsicOutliner` order and stable output for identical IR.
+- [ ] FileCheck tests demonstrate the curated `-O3` cleanup + post-cleanup contract check → `RefToWirePair` → `LinearizeSSA` + independent net IR verifier order and stable output for identical IR.
 - [ ] The allowed post-cleanup IR contract has positive coverage and rejects unapproved opcodes, vector types, odd/unapproved integer widths and `i1` packing, raw-pointer memory intrinsics, irreducible CFGs, and unlegalized `undef`/`poison`/`freeze` before net lowering.
 - [ ] `T&` becomes `(in, out)` at every surviving boundary and every call; each normal return defines every output. Read-only `const T&` borrows of copyable types preserve caller ownership through explicit duplication and gain no output wire.
 - [ ] Zero-use, one-use, two-use, and greater-than-two-use cases produce the specified erase/direct/balanced-dup behavior; zero-use non-erasable values and effect tokens are rejected rather than erased.
@@ -164,16 +163,11 @@ Run curated LLVM cleanup, enforce the allowed post-cleanup IR and guarded-evalua
 - [ ] Multiple uses of `std::unique_ptr`, effect tokens, and other linear-only values are rejected rather than duplicated.
 - [ ] The independent net IR verifier rejects deliberately corrupted IR, disallowed opcodes, unapproved vector/integer widths, `llvm.memcpy`/`llvm.memset` and other raw-pointer intrinsics, irreducible CFGs, and guarded-evaluation violations; tests do not rely solely on the pass that produced the IR.
 - [ ] Negative guardrail tests prove cleanup and lowering do not convert potentially trapping or diverging branches into eager `select`, hoist them past guards, or eagerly evaluate short-circuit operands or inactive `switch`/`std::visit` arms.
-- [ ] Native candidate analysis prevents net `δ`/`ε` insertion into native-internal SSA while preserving linear region interfaces.
-- [ ] A `const T&` read of a single field feeding a native candidate uses scalar field extraction and does not force whole-struct duplication or marshaling when that extraction applies; any conservative fallback records its full cost.
-- [ ] Loop tests distinguish compile-time-bounded, runtime-counted terminating, and potentially non-terminating/data-dependent loops. Only the first is eligible initially; the second becomes eligible only after the OD-1 termination and bound proofs exist, and the third is rejected as a native candidate.
-- [ ] Outliner positive tests satisfy every purity, port-shape, and safety rule; negative tests cover allocation, I/O, unknown calls, pointers, unsupported arity/marshaling, potentially non-terminating loops, and unprofitable regions.
-- [ ] Native target metadata includes ordered types, purity, source location, ABI version, actual port arity/shapes, calling-convention and thread-safety requirements, and packing/unpacking/marshaling plans and costs.
 - [ ] No Ivy support claim is inferred from middle-end tests alone.
 
 ### Review checkpoint
 
-Review the curated-pass and allowed-IR FileCheck output, independent verifier rejection tests, guarded-evaluation guards, field-selection evidence, loop-taxonomy results, and outliner port/marshaling metadata. **Stop here for user acceptance before Phase 3.**
+Review the curated-pass and allowed-IR FileCheck output, independent verifier rejection tests, guarded-evaluation guards, and field-selection evidence. **Stop here for user acceptance before Phase 3.**
 
 ### Dependency
 
@@ -204,7 +198,7 @@ Execute representative Loom programs end to end through `IvyEmitter` and the pin
 - [ ] Move-heavy tests show wire transfer without unnecessary `δ`; scope-exit tests show the required erasure behavior.
 - [ ] IVM runs reach valid normal form and report balanced allocated/freed memory; failures and vicious circles are distinguished from compiler diagnostics.
 - [ ] Explicit I/O tests preserve specified ordering.
-- [ ] Custom native extrinsics and parallel speedup are not claimed unless their separate Phase 4 evidence exists.
+- [ ] Parallel speedup is not claimed unless Phase 4 evidence exists.
 
 ### Review checkpoint
 
@@ -216,50 +210,45 @@ Phase 2 exit criteria, user acceptance of the Phase 2 review, the pinned Ivy/IVM
 
 ---
 
-## Phase 4 — Parallel IVM, native extrinsics, and measured optimization
+## Phase 4 — Parallel IVM and measured optimization
 
 ### Entry gate
 
-Phase 3 correctness, the Phase 0 feasibility report, and a demonstrated Loom-defined native extrinsic on the pinned runtime are required before Phase 4 starts. Phase 4 integrates and hardens that demonstrated path.
+Phase 3 correctness and user acceptance of the Phase 3 review are required before Phase 4 starts.
 
 ### Objectives
 
-Complete the initial Ivy backend, execute custom native regions, validate parallel correctness, and test the project's performance hypotheses.
+Complete the initial Ivy backend, validate parallel correctness, and test the project's performance hypotheses — pure interaction nets only (PD-1).
 
 ### Deliverables
 
 - Parallel IVM execution across several worker counts.
-- A working custom-extrinsic path approved by the Phase 0 feasibility report and architecture update, with verified port shapes and an explicit multi-input/multi-return marshaling plan.
-- Typed, versioned, concurrency-safe `runtime_ffi` wrappers with accounted marshaling storage and calling-convention metadata.
-- Profit-model tuning based on measurements, including packing/unpacking/marshaling and any whole-struct fallback, without weakening purity, guarded evaluation, or linearity checks.
-- Shared algorithmic C++20/Vine benchmarks and Loom ablations for curated LLVM cleanup and extrinsic outlining, with any Vine-native strength showcase reported separately under the fairness rules.
+- Shared algorithmic C++20/Vine benchmarks and a Loom ablation for curated LLVM cleanup, with any Vine-native strength showcase reported separately under the fairness rules.
 - A frozen, equivalence-reviewed Vine baseline using the **exact same `VineLang/vine` commit** as the Loom IVM runtime, idiomatic Vine implementations, shared algorithmic workloads, and at least one Vine-native strength workload such as difference lists or `~T` inverse-wire patterns.
-- A benchmark report following the pre-registered methodology, with baseline equivalence approved before any timing is examined and actual marshaling overhead recorded.
+- A benchmark report following the pre-registered methodology, with baseline equivalence approved before any timing is examined.
 
 ### Exit criteria
 
 - [ ] The sequential Phase 3 corpus also passes in parallel at 1, 2, 4, and the maximum supported worker count, subject to documented resource limits.
 - [ ] Pure programs produce deterministic observable results; effectful programs preserve their specified order.
-- [ ] At least one Loom-defined native extrinsic executes through the approved IVM path with correct scalar inputs/results, the Phase 0 approved port shape and marshaling plan, measured packing/unpacking overhead, and ABI mismatch rejection. This criterion is evidence to be executed later, not a claim of current support.
-- [ ] Concurrent extrinsic stress tests and applicable address/undefined-behavior/thread sanitizers report no errors.
-- [ ] Native calls do not retain pointers, allocate through unapproved channels, callback into nets, or access mutable globals.
-- [ ] The report includes full Loom, no-extrinsic-outlining, and no-curated-cleanup ablations where technically supported, plus native Clang `-O3` and equivalent Vine/IVM baselines.
+- [ ] Concurrent-worker stress tests and applicable address/undefined-behavior/thread sanitizers report no errors.
+- [ ] The report includes full Loom and no-curated-cleanup ablations where technically supported, plus native Clang `-O3` and equivalent Vine/IVM baselines.
 - [ ] The Vine baseline uses the exact same `VineLang/vine` commit as Loom's IVM runtime, idiomatic Vine rather than artificially crippled translations, shared algorithmic workloads, and at least one Vine-native strength workload; baseline equivalence was frozen and reviewed before timings were examined.
-- [ ] Any claim that curated LLVM cleanup or outlining helps is supported by its ablation and variability analysis, not by a single timing.
+- [ ] Any claim that curated LLVM cleanup helps is supported by its ablation and variability analysis, not by a single timing.
 - [ ] Any claim of being faster than Vine satisfies the pre-registered suite and claim rules; mixed or inconclusive results are reported as such.
 - [ ] Valid benchmark C++ requires no manual net wiring, `δ`, or `ε` management and parses cleanly with `clangd`.
 
 ### Review checkpoint
 
-Review the parallel correctness matrix, extrinsic port/marshaling and FFI stress/sanitizer evidence, frozen idiomatic-Vine equivalence record, and pre-registered benchmark/ablation report. **Stop here; Phase 5 requires separate design approval.**
+Review the parallel correctness matrix, sanitizer evidence, frozen idiomatic-Vine equivalence record, and pre-registered benchmark/ablation report. **Stop here; Phase 5 requires separate design approval.**
 
 ### Dependency and target status
 
-The entry gate above, user acceptance of the Phase 3 review, and an approved benchmark protocol before results are examined are mandatory. The **1.10× geometric-mean speedup over Vine/IVM is a reported objective, not a Phase 4 completion gate**. Phase 4 may complete with an inconclusive or negative performance result when all correctness and feasibility criteria pass; any performance claim must still satisfy the testing plan's claim rules.
+The entry gate above, user acceptance of the Phase 3 review, and an approved benchmark protocol before results are examined are mandatory. The **1.10× geometric-mean speedup over Vine/IVM is a reported objective, not a Phase 4 completion gate** — under PD-1 (pure nets) this objective is measured, not assumed, and may come out inconclusive or negative. Phase 4 may complete with an inconclusive or negative performance result when all correctness criteria pass; any performance claim must still satisfy the testing plan's claim rules.
 
 ---
 
-## Phase 5 — Future dedicated AOT native runtime
+## Phase 5 — Future dedicated AOT net runtime
 
 ### Objectives
 
@@ -309,9 +298,9 @@ The following require explicit specification and roadmap changes before work beg
 - User-provided copy/move special members and arbitrary RAII destructors.
 - General raw-pointer interop, custom deleters, `unique_ptr<T[]>`, and escaping references.
 - `std::tuple`, `std::pair`, read-only references and const member functions on linear-only types, and zero-copy borrow lowering.
-- Dynamic containers and native outlining of potentially non-terminating or data-dependent loops without a proven bound. Runtime-counted terminating loops with an explicit bound invariant and pure scalar body are approved per OD-1 (2026-12-25) as Phase 2/4 candidates after termination and bound proofs; until those proofs exist they are not outlined.
+- Dynamic containers. All loops lower to interaction nets under the language rules (PD-1); there is no outlining, so loop-termination proofs are not an outlining eligibility question — Loom does not prove termination for arbitrary programs.
 - Custom Loom diagnostics directly inside `clangd`.
-- Effectful or allocating native extrinsics.
+- Any Loom-defined native code path (native regions, outlining, custom extrinsics, `runtime_ffi`): excluded by PD-1 (2026-12-25); re-adding one requires a specification and roadmap change with explicit user approval.
 - Additional standard-library types and public tree conveniences beyond the approved inventory.
 
 Deferring an item is not permission to implement it partially or accept it silently.

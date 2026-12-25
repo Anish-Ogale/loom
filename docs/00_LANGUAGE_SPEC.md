@@ -9,7 +9,7 @@
 The keywords **MUST**, **MUST NOT**, **SHALL**, **SHOULD**, and **MAY** describe requirements for compilers and programs claiming conformance to this baseline. “Initial” means Phases 1–4; “deferred” means a feature requires a specification change and a roadmap entry before implementation.
 
 - A **value** is an owned scalar, aggregate, tagged alternative, owned tree node, or explicit effect token.
-- A **net-resident value** is represented by interaction-net structure. A **native-internal value** is ordinary LLVM SSA wholly inside an outlined native region.
+- A **net-resident value** is represented by interaction-net structure. All values are net-resident: Loom lowers programs to pure interaction nets only (decision PD-1, 2026-12-25); no native-code regions exist.
 - An **owned local** has exactly one current owner. Ownership can move, but cannot be implicitly shared.
 - A **copyable type** has a specified, type-aware duplication operation. A **linear-only type** has no duplication operation.
 - An **erasable type** is a supported scalar or enumeration, an aggregate/array/variant whose fields and alternatives are all erasable, or an approved owned-node type whose pointee is erasable. A type containing a non-erasable field is non-erasable. Effect tokens are not erasable. Erasability is orthogonal to copyability: `std::unique_ptr<T>` is linear-only but erasable through approved destruction.
@@ -60,7 +60,7 @@ Recursive trees MUST be expressible from aggregates, `std::variant`, and `std::u
 
 The following are rejected in the initial subset:
 
-- Raw pointer types, pointer arithmetic, `nullptr` as a user value, `void*`, `reinterpret_cast`, `const_cast`, `malloc`, `calloc`, `realloc`, and `free`. Typed internal FFI wrappers are exempt only inside `src/runtime_ffi/` and are not source-level capabilities.
+- Raw pointer types, pointer arithmetic, `nullptr` as a user value, `void*`, `reinterpret_cast`, `const_cast`, `malloc`, `calloc`, `realloc`, and `free`.
 - `std::unique_ptr` custom deleters, array form, `get`, and `release`; these expose unowned pointers or unspecified deletion behavior.
 - References as fields, container elements, or return values; rvalue-reference parameters other than the approved implementation of move operations; read-only reference parameters whose referred-to type is linear-only; const member functions on linear-only classes.
 - Unions, volatile accesses, inline assembly, atomics, `thread_local`, and mutable global or namespace-scope variables.
@@ -114,8 +114,8 @@ User-defined destructors and arbitrary RAII side effects are deferred. Loom MUST
 ### 5.1 Parameter mapping
 
 - An exclusive `T&` parameter is an initialized input and an output on every normal return. Its lowering is a pure `(in, out)` wire pair, whether or not the function changes the value.
-- A `const T&` parameter is a read-only input borrow for the duration of the call. In the initial subset, `T` MUST be copyable. The caller retains ownership through explicit type-directed duplication under Section 4.2. At approved native-candidate boundaries only, Architecture Section 5.4 requires field-sensitive scalarization when applicable rather than automatic whole-struct materialization; ordinary net borrows follow Section 4.2. The callee consumes or erases its independent input and has no output wire. Read-only references to linear-only types and zero-copy borrow lowering are deferred.
-- Reference parameters may not escape through returns, fields, captures, globals, or native calls.
+- A `const T&` parameter is a read-only input borrow for the duration of the call. In the initial subset, `T` MUST be copyable. The caller retains ownership through explicit type-directed duplication under Section 4.2. The callee consumes or erases its independent input and has no output wire. Read-only references to linear-only types and zero-copy borrow lowering are deferred.
+- Reference parameters may not escape through returns, fields, captures, or globals.
 - For a non-const member function, `this` is an exclusive borrow; for a const member function, it is read-only. The same overlap rules apply to the object expression. The copyable-only restriction also applies to the implicit object parameter: const member functions on linear-only classes are rejected and deferred, while non-const member functions may use an exclusive borrow of a supported linear-only class.
 
 ### 5.2 Alias rules at each call site
@@ -143,7 +143,7 @@ Mutation is permitted only through an owned local or an exclusive borrow. Read-o
 4. Structured `if`, `switch`, `for`, `while`, `do`, `return`, `break`, and `continue` are allowed when all values conform. Loops lower to explicit loop-carried input/output state and recursive or cyclic net structure.
 5. `std::variant` access lowers to tagged case structure. `std::visit` requires supported pure callables and a consistent result type. Accessing an inactive alternative with `std::get` is outside defined Loom behavior; no exception is implied.
 6. Approved `std::unique_ptr` dereference is an exclusive borrow of the pointee. Alias rules apply to the pointee and all other arguments. Allocation through approved construction lowers to net structure, not user-visible `malloc`.
-7. Recursion is allowed but not guaranteed to terminate. Native outlining must not change recursion, floating-point, or observable-effect semantics.
+7. Recursion is allowed but not guaranteed to terminate. All code lowers to interaction nets; cleanup must not change recursion, floating-point, or observable-effect semantics.
 8. Conditional expressions, `if`/`else`, `switch`, `std::visit`, `&&`, and `||` preserve C++20 guarded evaluation: unselected arms and unused right-hand operands are not evaluated. Potentially divergent, trapping, or effectful computation in an untaken arm must remain guarded and must not be speculated, hoisted across the condition, or folded into eager `select`. An inactive arm containing an effect token or another non-erasable value must never be constructed or connected to an active evaluation path; it must not be created only to erase later. Section 5.8 of the architecture specification defines the lowering and verification contract.
 
 ## 7. Approved headers and intrinsics
@@ -173,12 +173,12 @@ No public operation is conformant until this specification records its signature
 | Multiple uses of a copyable net value | Explicit balanced `@inet.dup` (`δ`) tree after copy semantics are made explicit |
 | Multiple uses of a linear-only value | Diagnostic; never implicit duplication |
 | Exclusive `T&` | `(in, out)` value wires with exactly one output on each return path |
-| `const T&` | Read-only input borrow of copyable `T`; Section 4.2 duplication preserves caller ownership, with mandatory field-sensitive scalarization at approved native boundaries when applicable, and no output wire is added |
+| `const T&` | Read-only input borrow of copyable `T`; Section 4.2 duplication preserves caller ownership, and no output wire is added |
 | Scope exit for approved owned types | Type-directed erasure/destruction |
 | `std::variant` | Tagged constructor and case interaction structure; `std::visit` evaluates only the active alternative's callable |
 | `std::unique_ptr<T>` | Unique owned net node; move transfers it and destruction erases it |
 | Structured control flow | Explicit guarded branch selection, non-evaluation of untaken arms, no construction of inactive non-erasable content, and path-correct ownership |
-| Eligible pure scalar region | Native extrinsic with explicit linear inputs/outputs; otherwise net lowering |
+| All code regions | Net lowering only — pure interaction nets (PD-1); no native-code regions exist |
 
 The architecture specification defines the verification of these contracts. A successful C++ parse alone is never evidence of conformance.
 

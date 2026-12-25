@@ -67,7 +67,6 @@ Every forbidden construct needs a focused rejection test. At minimum:
 - Read-only references and const member functions on linear-only types, plus multiple uses of linear-only values or effect tokens.
 - Zero-use non-erasable values and effect tokens that are not consumed by an approved operation.
 - Undefined reference outputs on any normal return.
-- Impure, allocating, unknown-call, or otherwise ineligible native regions at the middle-end boundary.
 
 ### 3.3 Diagnostic assertions
 
@@ -91,23 +90,19 @@ Using the generated compilation database, `clangd` must parse every valid public
 
 `tests/ir_lowering/` must include focused checks for:
 
-- Curated cleanup occurring before Loom transformations, with the exact order curated `-O3` cleanup + post-cleanup contract check → `RefToWirePair` → native candidate analysis → `LinearizeSSA` + independent net IR verifier → `ExtrinsicOutliner`.
+- Curated cleanup occurring before Loom transformations, with the exact order curated `-O3` cleanup + post-cleanup contract check → `RefToWirePair` → `LinearizeSSA` + independent net IR verifier.
 - The post-cleanup allowed-IR contract: approved opcodes and scalar widths, `i1` control-only legalization, rejection of odd/unapproved widths and packing, net-resident vectors, `llvm.memcpy`/`llvm.memset`, other raw-pointer intrinsics, irreducible CFGs, and unlegalized `undef`/`poison`/`freeze`.
-- Guard checks proving loop/SLP vectorization and `LoopIdiomRecognize` cannot leak unsupported constructs into net-lowered IR, while verified native-internal bodies may use a separate native pipeline.
+- Guard checks proving loop/SLP vectorization and `LoopIdiomRecognize` cannot leak unsupported constructs into net-lowered IR.
 - `RefToWirePair` at definitions, call sites, and every normal return.
 - References removed by optimization while original metadata remains available.
 - Zero uses of erasable values producing one type-correct erasure and zero uses of non-erasable values producing a diagnostic.
 - One use producing no `δ` or `ε`.
 - Read-only borrows of copyable values preserving caller ownership through explicit duplication without an output wire.
-- A `const T&` single-field read feeding a native candidate extracting and duplicating/marshaling only the fields read when scalar extraction applies, with no whole-struct `δ` or marshaling; conservative fallbacks must expose their cost.
 - Two uses producing one duplicator and more than two producing the specified deterministic balanced tree.
 - Stable use ordering and identical output across repeated runs.
 - Rejection of multiple uses of linear-only values.
 - Branch, phi, loop-carried, early-return, and aggregate-field ownership.
 - Negative guardrails proving potentially trapping or diverging arms are not converted to eager `select`, hoisted past guards, or eagerly evaluated for `&&`, `||`, `switch`, or `std::visit`.
-- Analysis-only native candidate marking before linearization and outlining transformation afterward.
-- Loop taxonomy checks separating compile-time-bounded loops, runtime-counted terminating loops (OD-1: Phase 2/4 candidates after termination and bound proofs), and rejected potentially non-terminating/data-dependent native candidates.
-- Native region inputs, outputs, metadata, ABI version, actual port arity/shapes, marshaling plans and costs, and profit-model rejection.
 
 FileCheck patterns must test semantics and structure, not merely the presence of a pass name. `CHECK-NOT` patterns are required where accidental extra `δ`/`ε` nodes would violate the contract.
 
@@ -123,8 +118,6 @@ Deliberately corrupted IR must be supplied to the verifier independent of the pr
 - A duplicated `std::unique_ptr` or effect token.
 - An erased non-erasable value or an unconsumed zero-use effect token.
 - An undefined exclusive-reference output.
-- A native-internal value escaping except through a declared output.
-- A native region containing I/O, allocation, an unknown call, or a net operation.
 
 The expected result is a controlled verification failure, not malformed Ivy or a runtime crash.
 
@@ -132,7 +125,7 @@ The expected result is a controlled verification failure, not malformed Ivy or a
 
 When the relevant phases begin:
 
-- Generate random pure scalar expression trees and compare native Clang, Loom/IVM, and outlined/native execution.
+- Generate random pure scalar expression trees and compare native Clang and Loom/IVM execution.
 - Apply semantics-preserving transformations such as inlineable function wrapping, redundant temporaries, and reassociation only where C++ semantics permit it; results must remain unchanged.
 - Generate structured control flow with owned aggregates and compare every result against native C++20.
 - Minimize every failure to a source-level reproducer and add it to the permanent corpus.
@@ -163,7 +156,6 @@ The runtime corpus must cover:
 - Data-dependent branches, loop-carried state, recursion, and early returns.
 - **Dead-branch and short-circuit divergence class:** using native C++20 termination and observable output as the oracle, cover (a) `cond ? safe : infinite_recursion()` with the recursive arm untaken, (b) guarded division or modulo by zero in an untaken arm, and (c) `&&`/`||` whose right operand would diverge, trap, or perform an effect if eagerly evaluated. Include inactive `switch` and `std::visit` arms and enforce timeouts. Verify selected-only evaluation: entirely erasable inactive structures may be removed only through approved type-directed erasure, while arms containing effect tokens or other non-erasable values must never be constructed or connected to an active evaluation path.
 - Explicit I/O and effect ordering.
-- Native extrinsic calls, argument/result ordering, ABI mismatch, and concurrent invocation in Phase 4.
 - Invalid nets and nontermination handled as distinct runtime outcomes with timeouts.
 
 ### 5.3 Sequential and parallel comparisons
@@ -174,15 +166,13 @@ For defined pure programs, observable output must be identical across configurat
 
 Record IVM interaction counts and memory statistics where available. Sequential interaction counts should be reproducible for identical input and runtime configuration. Allocated and freed totals must balance at successful normal form; a mismatch is a failure, not a statistic to ignore.
 
-### 5.4 Native runtime and FFI checks
+### 5.4 Runtime sanitizer and stress checks
 
 Phase 4 and Phase 5 must use applicable sanitizers and stress tests:
 
-- Address and undefined-behavior sanitizers for native wrappers and runtime code.
-- Thread sanitizer or an equivalent documented race-detection strategy for concurrent workers and extrinsic calls.
-- Concurrent calls with varying worker counts and region sizes.
-- ABI name, type, arity, and version mismatch tests.
-- Pointer-lifetime checks proving wrappers retain no argument or result pointers.
+- Address and undefined-behavior sanitizers for runtime code.
+- Thread sanitizer or an equivalent documented race-detection strategy for concurrent workers.
+- Concurrent runs with varying worker counts.
 - Leak checks and normal-form accounting across repeated runs.
 
 A future lock-free AOT claim additionally requires design-level progress and reclamation evidence; sanitizer success alone is insufficient.
@@ -194,7 +184,6 @@ The benchmark program must answer separate questions rather than combining them 
 | Question | Required comparison |
 |---|---|
 | Does curated LLVM cleanup help? | Full Loom versus the same Loom pipeline without the curated cleanup ablation |
-| Do native extrinsics help? | Full Loom versus the same pipeline without extrinsic outlining |
 | Is the initial runtime competitive? | Full Loom/IVM versus idiomatic, equivalence-reviewed Vine/IVM built from the exact same `VineLang/vine` commit at identical worker counts |
 | What does net lowering cost? | Loom versus native Clang `-O3` on the same C++20 source and input |
 | Does parallelism scale? | Each Loom/Vine configuration at 1, 2, 4, and other supported worker counts |
@@ -206,7 +195,7 @@ If an ablation cannot technically be produced without changing semantics, report
 
 Shared algorithmic benchmarks use functionally equivalent implementations with identical inputs and correctness oracles; the separate Vine-native strength showcase follows Section 7.1. The initial suite must include:
 
-1. **Scalar math:** tight arithmetic kernels that exercise native outlining and floating-point/integer semantics.
+1. **Scalar math:** tight arithmetic kernels that exercise net lowering of floating-point/integer semantics (pure nets, PD-1 — no native outlining exists).
 2. **Tree map/reduce:** recursive owned structures using aggregates, variants, and unique ownership.
 3. **Divide-and-conquer:** independent subproblems suitable for coarse-grained net parallelism.
 4. **Dataflow:** staged transformations with explicit pure data dependencies.
@@ -260,7 +249,6 @@ If the result is mixed or the interval includes `1.00×`, the approved statement
 ### 9.2 Factor-specific claims
 
 - “Curated LLVM cleanup improves performance” requires the cleanup ablation to show a positive speed ratio whose 95% interval excludes `1.00×` on the targeted suite.
-- “Native extrinsics improve performance” requires the equivalent outlining ablation result.
 - “Parallel execution scales” requires per-worker-count results and overhead analysis; one fast parallel run is insufficient.
 - “Native AOT is lock-free” requires the Phase 5 design evidence, not a benchmark.
 
@@ -285,12 +273,11 @@ A broader claim that Loom is “easier than Vine” requires a controlled user s
 | Move as wire transfer and RAII as erasure | Focused IR checks plus ownership/tree execution tests | 2–3 |
 | Variant and unique ownership lowering | Nested variant/tree differential tests | 1–3 |
 | IvyEmitter targeting IVM | Upstream parse and execute chain on pinned commit | 3 |
-| Coarse-grained native extrinsics | Custom IVM execution, FFI safety, concurrency stress, outlining ablation | 4 |
 | Automatic parallel execution | Sequential/parallel differential corpus and worker scaling | 4 |
 | Faster than Vine | Pre-registered equivalent suite, confidence intervals, full disclosure | 4 |
 | Fair Vine baseline | Identical upstream commit, idiomatic source, frozen equivalence review, and Vine-native strength coverage | 4 |
 | Future lock-free AOT runtime | Differential parity, progress/reclamation argument, sanitizers, benchmarks | 5 |
 
-## 11. Documentation-only verification for this baseline
+## 11. Verification status
 
-For the current planning change, verification is limited to documentation content, cross-reference resolution, phase numbering and curated pass order, allowed-IR and guarded-evaluation consistency, loop-taxonomy and evidence-path consistency, preserved Phase 0 gate status, and inspection of the uncommitted diff and unchanged `HEAD`. No implementation, build, test-harness, script, runtime-spike, artifact-directory, or `.gitignore` files were created. There is no compiler, test runner, or benchmark binary to execute yet.
+Phase 0 (2026-12-25) was executed and accepted: toolchain/pin research (T-001) and the Ivy spike plus feasibility study (T-002), with raw logs in gitignored `artifacts/phase-0/` and accepted records in `docs/evidence/phase-0/`. The PD-1 pure-nets decision (2026-12-25) is a documentation change verified by cross-reference consistency across all five documents (pass order, scalar mapping, phase gates, backlog); no implementation, build, or test harness exists yet — there is no compiler, test runner, or benchmark binary to execute.
