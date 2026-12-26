@@ -1,0 +1,452 @@
+{
+  "schema": "loom-ir-lowering-manifest/v1",
+  "ticket": "T-204",
+  "role": "Lane D test_author",
+  "base_commit": "44b106671e960c4938acb831b545afe3ebd62ad4",
+  "derived_from": [
+    "docs/00_LANGUAGE_SPEC.md",
+    "docs/03_TESTING_AND_BENCHMARKS.md §3.1, §3.4"
+  ],
+  "status_note": "Positive conformance corpus. Every file MUST be accepted with zero Loom diagnostics (spec §8.4), reach LLVM IR generation, and parse as clean C++20 under clangd using the generated compilation database (testing doc §3.4) - this directory doubles as the clangd corpus (see CLANGD.md). later_phase_checks annotate the Phase 2 FileCheck and Phase 3 differential obligations; they are not executable yet (no build system).",
+  "runner_defaults": {
+    "mode": "accept",
+    "checks": [
+      "zero-loom-diagnostics",
+      "reaches-llvm-ir-generation",
+      "no-crash-no-hang",
+      "clangd-parses-as-clean-cxx20 (testing doc §3.4)"
+    ],
+    "semantics": "Valid programs SHOULD produce no Loom diagnostic (spec §8.4); standard Clang warnings remain distinct from subset errors. PD-1: no test in this corpus uses [[inet::extrinsic]], native-code regions, runtime_ffi, or outlining - pure interaction nets only."
+  },
+  "tests": [
+    {
+      "file": "scalars_basic.cpp",
+      "title": "approved scalar types",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.1 (scalars)",
+        "docs/evidence/phase-0/scalar-mapping.md §2 (approved widths)"
+      ],
+      "status": "proposed",
+      "accept": "Compiles with zero Loom diagnostics and reaches LLVM IR generation.",
+      "later_phase_checks": [
+        "Phase 2 FileCheck: only approved scalar widths appear; bool legalized from i1 to the approved Boolean representation",
+        "Phase 3 differential vs native C++20"
+      ],
+      "notes": "Every approved scalar type: bool, char, fixed-width signed/unsigned integers in approved widths, IEEE float and double (spec §3.1; scalar-mapping §2). All arithmetic is in range, so native C++20 behavior is fully defined."
+    },
+    {
+      "file": "scalars_conversions.cpp",
+      "title": "approved scalar conversions",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.1 (conversions follow C++20 and must have a defined Ivy lowering)",
+        "docs/evidence/phase-0/scalar-mapping.md §4 (masking/sign-extension rules)"
+      ],
+      "status": "proposed",
+      "accept": "Compiles with zero Loom diagnostics and reaches LLVM IR generation.",
+      "later_phase_checks": [
+        "Phase 2 FileCheck: narrowing conversions carry the approved masking/sign-extension legalization (scalar-mapping §4)",
+        "Phase 3 differential vs native C++20"
+      ],
+      "notes": "Conversions among approved scalars: signed<->unsigned same width, narrowing, int<->float<->double, int->bool. All values are in range so native behavior is fully defined; narrowing conversions exercise the Phase 0 masking/sign-extension legalization rules."
+    },
+    {
+      "file": "enums.cpp",
+      "title": "scoped and unscoped enumerations with fixed underlying values",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.1 (enumerations)"
+      ],
+      "status": "proposed",
+      "accept": "Compiles with zero Loom diagnostics and reaches LLVM IR generation.",
+      "later_phase_checks": [
+        "Phase 3 differential vs native C++20"
+      ],
+      "notes": "Scoped enum with fixed approved-width underlying type and unscoped enum with fixed underlying int; switch over an enum; enum-to-int conversion. No reflective or RTTI use (spec §3.1) - RTTI is rejected in tests/frontend_reject/rtti_typeid.cpp."
+    },
+    {
+      "file": "immutable_globals.cpp",
+      "title": "immutable constexpr/const globals (allowed)",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.2 (immutable constexpr/const globals are allowed)"
+      ],
+      "status": "proposed",
+      "accept": "Compiles with zero Loom diagnostics and reaches LLVM IR generation.",
+      "later_phase_checks": [
+        "Phase 3 differential vs native C++20"
+      ],
+      "notes": "Immutable constexpr/const globals are allowed when all other rules hold (spec §3.2). Contrast tests/frontend_reject/mutable_global.cpp."
+    },
+    {
+      "file": "aggregates.cpp",
+      "title": "aggregates: nested structs, copy, field mutation",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.1 (aggregates)",
+        "00_LANGUAGE_SPEC.md §4.2.3 (compiler-generated aggregate copies duplicate each field)"
+      ],
+      "status": "proposed",
+      "accept": "Compiles with zero Loom diagnostics and reaches LLVM IR generation.",
+      "later_phase_checks": [
+        "Phase 2 FileCheck: aggregate copy lowers to field-wise duplication; no llvm.memcpy",
+        "Phase 3 differential vs native C++20"
+      ],
+      "notes": "Nested aggregates with supported value-type fields only (no reference fields, no mutable static fields). Copy is compiler-generated and field-wise (spec §4.2.3); mutation is through an owned local (spec §5.2)."
+    },
+    {
+      "file": "std_array.cpp",
+      "title": "std::array of a supported type",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.1 (fixed arrays)",
+        "00_LANGUAGE_SPEC.md §2.1 (allowlisted facility used with host library)"
+      ],
+      "status": "proposed",
+      "accept": "Compiles with zero Loom diagnostics and reaches LLVM IR generation; the host library implementation body must not trigger false-positive rejections.",
+      "later_phase_checks": [
+        "Phase 2 FileCheck: array copy scalarized before the post-cleanup contract check (no llvm.memcpy)",
+        "Phase 3 differential vs native C++20"
+      ],
+      "notes": "Valid allowlisted std::array usage under the host standard library (spec §2.1 boundary: library internals are not recursively diagnosed). Dynamic-index READS are fine; dynamic-index REFERENCES without a disjointness proof are rejected (tests/frontend_reject/alias_dynamic_array_indices.cpp)."
+    },
+    {
+      "file": "variants_nested.cpp",
+      "title": "std::variant: active access, assignment, aggregates, nesting, visit",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.1 (tagged unions)",
+        "00_LANGUAGE_SPEC.md §6.5 (variant access and std::visit)"
+      ],
+      "status": "proposed",
+      "accept": "Compiles with zero Loom diagnostics and reaches LLVM IR generation; the host library implementation body must not trigger false-positive rejections.",
+      "later_phase_checks": [
+        "Phase 2 FileCheck: tagged constructor and case interaction structure; std::visit evaluates only the active alternative's callable",
+        "Phase 3 differential vs native C++20"
+      ],
+      "notes": "All std::get accesses target the ACTIVE alternative (accessing an inactive alternative is outside defined Loom behavior, spec §6.5, and is not tested here). Visitor is pure with a consistent result type (spec §6.5). Nested variants and variants of aggregates are supported value types (spec §3.1)."
+    },
+    {
+      "file": "recursive_tree.cpp",
+      "title": "recursive owned tree from aggregates, variant, and unique_ptr",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.1 (recursive trees MUST be expressible from aggregates, std::variant, and std::unique_ptr)",
+        "00_LANGUAGE_SPEC.md §6.7 (recursion allowed)"
+      ],
+      "status": "proposed",
+      "accept": "Compiles with zero Loom diagnostics and reaches LLVM IR generation; the host library implementation body must not trigger false-positive rejections.",
+      "later_phase_checks": [
+        "Phase 2 FileCheck: owned net nodes, tagged case structure, move as wire transfer",
+        "Phase 3 differential vs native C++20 on deep and wide trees (testing doc §5.2)"
+      ],
+      "notes": "Recursion through exclusive borrows; the visitor is pure with a consistent result type; each std::move transfers ownership exactly once; scope exit erases the owned chain recursively (spec §4.4). Visitor parameter binding semantics are pending the spec §7 allowlist metadata; this test expresses the spec §6.5 intent. Host-library validity of the recursive shape is confirmed by the clangd parse check (testing doc §3.4); if the host library rejects the shape, the corpus will be updated with the catalog-approved recursive shape."
+    },
+    {
+      "file": "unique_ptr_ops.cpp",
+      "title": "approved std::unique_ptr operations",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.1 (owned nodes: approved construction, move, reset, destruction, exclusive dereference only)",
+        "00_LANGUAGE_SPEC.md §6.6"
+      ],
+      "status": "proposed",
+      "accept": "Compiles with zero Loom diagnostics and reaches LLVM IR generation; the host library implementation body must not trigger false-positive rejections.",
+      "later_phase_checks": [
+        "Phase 2 FileCheck: unique owned net node; move transfers it without δ; destruction erases it",
+        "Phase 3 differential vs native C++20"
+      ],
+      "notes": "Approved operations only: construction, move, reset, destruction, exclusive dereference (spec §3.1). Sequential non-overlapping dereference borrows are permitted; simultaneous overlapping borrows of one pointee are rejected (tests/frontend_reject/alias_pointee_overlap.cpp). get/release/custom deleters/array form are rejected (tests/frontend_reject/unique_ptr_*.cpp). std::make_unique is APPROVED as the construction spelling (user decision 2026-12-25); the null state after q.reset() remains pending the spec §7 inventory - see PENDING.md."
+    },
+    {
+      "file": "copy_vs_move.cpp",
+      "title": "copyable aggregates vs owned types; move and reinitialization after move",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §4.2 (copy semantics)",
+        "00_LANGUAGE_SPEC.md §4.3 (move semantics)",
+        "00_LANGUAGE_SPEC.md §9 (source-to-net contract)"
+      ],
+      "status": "proposed",
+      "accept": "Compiles with zero Loom diagnostics and reaches LLVM IR generation.",
+      "later_phase_checks": [
+        "Phase 2 FileCheck: copyable multiple uses produce an explicit balanced δ tree (n=3 splits ceil/floor); move produces a wire transfer with CHECK-NOT δ; reinitialization after move is accepted",
+        "Phase 3 differential vs native C++20"
+      ],
+      "notes": "Copyable aggregates copy field-wise (spec §4.2.3); linear-only fields would make the type non-copyable (spec §4.2.4, rejected in tests/frontend_reject/copy_of_linear_only.cpp). Move is an ownership transfer that SHOULD lower to a wire transfer without δ (spec §4.3); the moved-from local is reinitialized before any read, which is allowed. Rejected use-after-move: tests/frontend_reject/linear_use_after_move.cpp."
+    },
+    {
+      "file": "zero_use_erasable.cpp",
+      "title": "zero-use values of erasable types (accepted, erased)",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §4.2.6 (zero-use erasable values are erased)",
+        "00_LANGUAGE_SPEC.md §9 (zero remaining uses of an erasable value)"
+      ],
+      "status": "proposed",
+      "accept": "Compiles with zero Loom diagnostics and reaches LLVM IR generation.",
+      "later_phase_checks": [
+        "Phase 2 FileCheck: exactly one type-correct erasure per zero-use erasable value that survives cleanup (ε / vi:f64:drop for boxed f64)",
+        "Phase 3 differential vs native C++20"
+      ],
+      "notes": "Spec §4.2.6/§9: a zero-use value of an erasable type MUST be accepted and lowered with exactly one type-correct erasure. Curated cleanup may remove the dead code before verification (architecture §5.2); the ACCEPT assertion is zero Loom diagnostics. The REJECT counterpart for zero-use NON-erasable values requires effect tokens - see PENDING.md. Clang unused-variable warnings are distinct from Loom diagnostics (spec §8.4)."
+    },
+    {
+      "file": "references_exclusive.cpp",
+      "title": "exclusive references: (in, out) wire pairs and multiple returns",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §5.1 (exclusive T& parameter mapping)",
+        "00_LANGUAGE_SPEC.md §6.1 (multiple returns merged into explicit output wires)",
+        "01_ARCHITECTURE.md §5.3 (RefToWirePair)"
+      ],
+      "status": "proposed",
+      "accept": "Compiles with zero Loom diagnostics and reaches LLVM IR generation.",
+      "later_phase_checks": [
+        "Phase 2 FileCheck: RefToWirePair at definitions, call sites, and every normal return; each normal return defines every reference output",
+        "Phase 3 differential vs native C++20"
+      ],
+      "notes": "An exclusive T& parameter is an initialized input and an output on every normal return, lowered as a pure (in, out) wire pair whether or not the function changes the value (spec §5.1). The rejected counterpart (output undefined on a path) is tests/frontend_reject/undefined_reference_output.cpp."
+    },
+    {
+      "file": "references_readonly.cpp",
+      "title": "read-only references to copyable types",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §5.1 (const T& is a read-only input borrow; T MUST be copyable)",
+        "00_LANGUAGE_SPEC.md §5.2 (two read-only references to overlapping copyable objects - Allow)"
+      ],
+      "status": "proposed",
+      "accept": "Compiles with zero Loom diagnostics and reaches LLVM IR generation.",
+      "later_phase_checks": [
+        "Phase 2 FileCheck: read-only borrow preserves caller ownership through explicit duplication and gains NO output wire (CHECK-NOT)",
+        "Phase 3 differential vs native C++20"
+      ],
+      "notes": "const T& requires copyable T (spec §5.1); the caller retains ownership through explicit type-directed duplication (spec §4.2) and the callee adds no output wire. Read-only/read-only overlap on copyable objects is the allowed §5.2 row. Read-only borrows of linear-only types are rejected (tests/frontend_reject/const_ref_linear_only.cpp)."
+    },
+    {
+      "file": "alias_disjoint_fields.cpp",
+      "title": "alias: proven-disjoint fields and constant array indices (allowed)",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §5.2 (exclusive references to compiler-proven disjoint direct fields - Allow; array elements with distinct constant indices - Allow)"
+      ],
+      "status": "proposed",
+      "accept": "Compiles with zero Loom diagnostics and reaches LLVM IR generation.",
+      "later_phase_checks": [
+        "Phase 2 FileCheck: both exclusive arguments lower to independent (in, out) wire pairs",
+        "Phase 3 differential vs native C++20"
+      ],
+      "notes": "Positive counterparts of tests/frontend_reject/alias_whole_object_and_field.cpp and tests/frontend_reject/alias_dynamic_array_indices.cpp. Untouched exclusive parameters pass their input through as output (spec §5.1), so f's empty body is conformant."
+    },
+    {
+      "file": "member_functions.cpp",
+      "title": "member functions: const on copyable, non-const on linear-only, stateless static",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §5.1 (this is an exclusive borrow for non-const, read-only for const member functions)",
+        "00_LANGUAGE_SPEC.md §3.2 (stateless static member functions allowed)"
+      ],
+      "status": "proposed",
+      "accept": "Compiles with zero Loom diagnostics and reaches LLVM IR generation.",
+      "later_phase_checks": [
+        "Phase 2 FileCheck: const member function on a copyable class adds no output wire; non-const member function on a linear-only class uses an exclusive this borrow",
+        "Phase 3 differential vs native C++20"
+      ],
+      "notes": "Counter is copyable (all fields are scalars), so its const member function is permitted; Box is linear-only (contains std::unique_ptr), so only non-const member functions are permitted - the const counterpart is rejected in tests/frontend_reject/const_member_on_linear_only.cpp. User-provided ordinary member functions are allowed when their bodies conform and they are pure (spec §3.2)."
+    },
+    {
+      "file": "control_flow.cpp",
+      "title": "structured control flow: branches, all loops, break/continue, switch, recursion",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §6.4 (structured if/switch/for/while/do/return/break/continue)",
+        "00_LANGUAGE_SPEC.md §6.7 (recursion allowed)",
+        "00_LANGUAGE_SPEC.md §6.1 (multiple returns)"
+      ],
+      "status": "proposed",
+      "accept": "Compiles with zero Loom diagnostics and reaches LLVM IR generation.",
+      "later_phase_checks": [
+        "Phase 2 FileCheck: explicit guarded branch selection; loop-carried input/output state; phi and early-return ownership",
+        "Phase 3 differential vs native C++20"
+      ],
+      "notes": "All structured control-flow forms of spec §6.4 (goto is rejected in tests/frontend_reject/goto_statement.cpp). Guarded evaluation of untaken arms (spec §6.8) is exercised by guarded_dead_branch.cpp. Range-based for is NOT used here: the iterator protocol's allowlist status is pending - see PENDING.md."
+    },
+    {
+      "file": "loops_ownership.cpp",
+      "title": "loop-carried ownership and guarded division",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §4.1 (ownership is path-sensitive across loop iterations)",
+        "00_LANGUAGE_SPEC.md §6.8 (guarded evaluation)"
+      ],
+      "status": "proposed",
+      "accept": "Compiles with zero Loom diagnostics and reaches LLVM IR generation.",
+      "later_phase_checks": [
+        "Phase 2 FileCheck: loop-carried input/output state with path-correct ownership; the division remains dominated by its guard",
+        "Phase 3 differential vs native C++20"
+      ],
+      "notes": "Loop-carried aggregate state with break/continue exercises path-sensitive ownership (spec §4.1: a static SSA use count alone is not sufficient). The division in the conditional operator is guarded - the untaken arm must not be speculated (spec §6.8); the trapping-arm counterpart is guarded_dead_branch.cpp."
+    },
+    {
+      "file": "templates_concepts.cpp",
+      "title": "user templates, concepts, constexpr, consteval (checked after instantiation)",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §2.3 (templates, concepts, constexpr, consteval checked after Clang instantiation and constant evaluation)"
+      ],
+      "status": "proposed",
+      "accept": "Compiles with zero Loom diagnostics and reaches LLVM IR generation; only the resulting specialized constructs must conform.",
+      "later_phase_checks": [
+        "Phase 1/2: post-instantiation checking verified together with tests/frontend_reject/opaque_*.cpp",
+        "Phase 3 differential vs native C++20"
+      ],
+      "notes": "User-written templates, concepts, constexpr, and consteval are checked AFTER Clang instantiation and constant evaluation (spec §2.3); only the resulting specialized constructs must conform. static_assert and consteval use native Clang constant evaluation. No std type traits or std concepts are used (allowlist pending); the concept is user-defined."
+    },
+    {
+      "file": "guarded_dead_branch.cpp",
+      "title": "guarded evaluation: dead branches, trapping arms, short-circuiting",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §6.8 (guarded evaluation)",
+        "01_ARCHITECTURE.md §5.8 (evaluation-order and guarded-evaluation invariant)",
+        "03_TESTING_AND_BENCHMARKS.md §5.2 (dead-branch and short-circuit divergence class)"
+      ],
+      "status": "proposed",
+      "accept": "Compiles with zero Loom diagnostics and reaches LLVM IR generation. Every function MUST be accepted; untaken arms must remain guarded through cleanup, lowering, and emission.",
+      "later_phase_checks": [
+        "Phase 2 negative guardrail FileCheck: no eager select, no hoisting across guards, no eager &&/||/switch/visit arm evaluation",
+        "Phase 3 differential vs native C++20 termination and observable output WITH TIMEOUTS: (a) cond ? safe : infinite_recursion(), (b) guarded division/modulo by zero, (c) &&/|| whose right operand would trap, plus inactive switch and std::visit arms"
+      ],
+      "notes": "ACCEPT assertion: zero Loom diagnostics. These are the source-level counterparts of the Phase 2 negative guardrail FileCheck tests and the Phase 3 dead-branch/short-circuit differential tests (testing doc §5.2). An inactive arm containing an effect token or another non-erasable value must NEVER be constructed or connected to an active evaluation path (architecture §5.8) - effect-token variants of these tests are pending the intrinsics API (see PENDING.md). On paths where z is unused, z is a zero-use erasable scalar and is erased (zero_use_erasable.cpp)."
+    },
+    {
+      "file": "scope_exit.cpp",
+      "title": "scope exit: type-directed erasure of owned values",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §4.4 (RAII and scope exit)",
+        "00_LANGUAGE_SPEC.md §9 (scope exit for approved owned types)"
+      ],
+      "status": "proposed",
+      "accept": "Compiles with zero Loom diagnostics and reaches LLVM IR generation.",
+      "later_phase_checks": [
+        "Phase 2 FileCheck: type-directed erasure/destruction at scope exit; recursive aggregate erase",
+        "Phase 3 differential vs native C++20 (copy-versus-move behavior and recursive scope-exit erasure, testing doc §5.2)"
+      ],
+      "notes": "Owned net structure that is not transferred MUST be erased recursively at scope exit (spec §4.4). User-defined destructors are deferred and rejected (tests/frontend_reject/user_destructor.cpp); destruction here is compiler-specified for approved library types."
+    },
+    {
+      "file": "pure_functions.cpp",
+      "title": "pure function composition and summaries",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §1 (pure function)",
+        "00_LANGUAGE_SPEC.md §6.2 (purity computed from body and callee summaries)"
+      ],
+      "status": "proposed",
+      "accept": "Compiles with zero Loom diagnostics and reaches LLVM IR generation; the call graph is summarized pure bottom-up.",
+      "later_phase_checks": [
+        "Phase 2 FileCheck: only approved pure operations in the lowered IR",
+        "Phase 3 differential vs native C++20"
+      ],
+      "notes": "Purity is computed bottom-up from function bodies and callee summaries (spec §6.2); this valid pure call graph MUST be accepted and summarized pure. Missing summaries MUST NOT be treated as proof of purity - that checker property is verified via the Phase 1 exit criteria, not by a source test. No user-facing purity annotation exists in the spec; none is used here. Observable I/O requires approved intrinsics with explicit effect tokens - see PENDING.md."
+    },
+    {
+      "file": "io_ordering.cpp",
+      "title": "explicit I/O ordering via the linear effect-token chain",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §6.3 (observable I/O only through approved intrinsics; explicit linear effect token puts ordering in the net)",
+        "00_LANGUAGE_SPEC.md §4.2.6 (token consumed by approved intrinsics)",
+        "include/inet/intrinsics.hpp (ownership and ordering contract)"
+      ],
+      "status": "proposed",
+      "accept": "Compiles with zero Loom diagnostics and reaches LLVM IR generation; parses as clean C++20 (clangd corpus).",
+      "later_phase_checks": [
+        "Phase 2 FileCheck: the token is a linear-only net value with exactly one owning use per operation; never duplicated (CHECK-NOT δ) and never erased (CHECK-NOT ε)",
+        "Phase 3 differential: native stdout \"Hi!\" must match pinned-IVM execution exactly, sequentially and at worker counts 1/2/4/max (testing doc §5.3); observable order must match the source-level token chain"
+      ],
+      "notes": "Covers the deferred PENDING scenarios 1-2 (explicit I/O ordering; token created by io_start and consumed exactly once per operation, ending in io_finish). The inet/intrinsics.hpp public symbol inventory (IoToken + 7 operations) is assumed allowlisted per the header's proposed spec §7 inventory. std::move on the token is the ownership transfer (spec §4.3: wire transfer without δ); the target is reinitialized before any read."
+    },
+    {
+      "file": "io_read_ops.cpp",
+      "title": "I/O read operations with exclusive reference out-parameters",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §5.1 (exclusive T& is an (in, out) wire pair)",
+        "include/inet/intrinsics.hpp (read ops return the value through an exclusive out-parameter)"
+      ],
+      "status": "proposed",
+      "accept": "Compiles with zero Loom diagnostics and reaches LLVM IR generation; parses as clean C++20 (clangd corpus).",
+      "later_phase_checks": [
+        "Phase 2 FileCheck: each out-parameter lowers to an (in, out) wire pair defined on every normal return (RefToWirePair)",
+        "Phase 3 differential with scripted stdin: EOF (0xFFFFFFFF sentinel), valid byte, and valid UTF-8 scalar cases must match native C++20 output"
+      ],
+      "notes": "Sequential exclusive out-parameter borrows (out passed to two calls) are permitted: each call defines the output on every normal return (spec §5.1). The mask (out & 0xFFu) keeps the native conversion fully defined. EOF/malformed-input sentinels mirror the pinned IVM built-ins per the header contract."
+    },
+    {
+      "file": "io_guarded_arms.cpp",
+      "title": "guarded evaluation of arms containing effect tokens",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §6.8 (guarded evaluation; unselected arms are not evaluated)",
+        "01_ARCHITECTURE.md §5.8 (an inactive arm containing an effect token must never be constructed or connected to an active evaluation path)",
+        "00_LANGUAGE_SPEC.md §4.1 (path-sensitive ownership)"
+      ],
+      "status": "proposed",
+      "accept": "Compiles with zero Loom diagnostics and reaches LLVM IR generation. Every function MUST be accepted; effectful arms remain guarded and path-sensitive ownership holds on every path.",
+      "later_phase_checks": [
+        "Phase 2 negative guardrail FileCheck: no hoisting/speculation of the effectful arm across its guard; the inactive arm is never constructed or connected to an active evaluation path (architecture §5.8)",
+        "Phase 3 differential WITH TIMEOUTS: native C++20 termination and observable output as the oracle - with c == false / x != 0 nothing is printed and execution terminates"
+      ],
+      "notes": "Covers the deferred PENDING scenario 4 (guarded arms containing effect tokens) at source level. The token chain stays intra-function (no user-function token passing - see tests/frontend_reject/effect_token_outside_contract.cpp). guarded_ternary is the spec §4.1 path-sensitivity probe: both arms textually move from io, but exactly one evaluates."
+    },
+    {
+      "file": "io_effect_summary.cpp",
+      "title": "effectful summaries propagate bottom-up through callers",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §6.2 (purity computed from body and callee summaries; missing summaries are not proof of purity)",
+        "00_LANGUAGE_SPEC.md §6.3 (I/O through approved intrinsics is an observable effect)"
+      ],
+      "status": "proposed",
+      "accept": "Compiles with zero Loom diagnostics and reaches LLVM IR generation; the call graph is summarized effectful bottom-up (not pure).",
+      "later_phase_checks": [
+        "Phase 1 exit criterion: effect summaries computed bottom-up; a caller of an effectful callee must NOT be summarized pure",
+        "Phase 2 FileCheck: only approved effect operations appear in the lowered IR of both functions"
+      ],
+      "notes": "Covers the deferred PENDING scenario 5 source-level side (effectful callee correctly summarized, caller inherits). The missing-summaries-must-not-prove-purity checker property remains a Phase 1 exit criterion, not a source test. Complements tests/ir_lowering/pure_functions.cpp (pure call graph)."
+    },
+    {
+      "file": "tree_conveniences.cpp",
+      "title": "inet/tree.hpp value-semantic conveniences",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.1 (recursive trees; tree.hpp conveniences)",
+        "00_LANGUAGE_SPEC.md §7.1 (tree.hpp inventory)"
+      ],
+      "status": "proposed",
+      "accept": "Compiles with zero Loom diagnostics from every lane (executed 2026-12-25).",
+      "later_phase_checks": [
+        "Phase 2 FileCheck: make_leaf/make_branch lower to variant/unique_ptr net structure."
+      ]
+    },
+    {
+      "file": "range_for.cpp",
+      "title": "range-based for over std::array",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §6.4 (structured for loops allowed when all values conform)"
+      ],
+      "status": "proposed",
+      "accept": "Compiles with zero Loom diagnostics from every lane (executed 2026-12-25 on the pinned host libstdc++).",
+      "later_phase_checks": [
+        "Phase 2: confirm the desugared iterator operations lower within the approved IR contract."
+      ]
+    },
+    {
+      "file": "core_scalars.cpp",
+      "title": "inet/core.hpp approved scalar aliases and API-version constants",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.1 (approved scalars; f64 copyable-via-primitive)",
+        "00_LANGUAGE_SPEC.md §7.1 (inet/core.hpp inventory)"
+      ],
+      "status": "proposed",
+      "accept": "Compiles with zero Loom diagnostics and reaches LLVM IR generation.",
+      "later_phase_checks": [
+        "Phase 2 FileCheck: alias uses lower to the approved scalar encodings (ivm:n32 / ivm:f32 / boxed f64)",
+        "Phase 3 differential vs native C++20"
+      ],
+      "notes": "Authored 2026-12-25 (closeout T-304). Regression coverage for the T-301a ISYSTEM-DIFF finding: core.hpp-including TUs false-fired 10x LOOM-STD-012 under -I before the core.hpp symbols (kApiVersionMajor/kApiVersionMinor, i8/u8/i16/u16/i32/u32/f32/f64) were added to the Opaque-Builtin Boundary allowlist. Executed-verified: zero Loom diagnostics on all six lanes under -I (artifacts/phase-1/T-304/)."
+    },
+    {
+      "file": "io_start_unevaluated.cpp",
+      "title": "unevaluated io_start() mentions (noexcept/decltype/sizeof) create no effect token",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §6.3 item 3 (single entry-token rule; unevaluated mentions are not counted)"
+      ],
+      "status": "proposed",
+      "accept": "Compiles with zero Loom diagnostics and reaches LLVM IR generation.",
+      "later_phase_checks": [
+        "Phase 2 FileCheck: unevaluated operands contribute no IR and no effect-token wire",
+        "Phase 3 differential vs native C++20"
+      ],
+      "notes": "Authored 2026-12-25 (closeout T-304) as regression coverage for the closeout Watchdog re-audit finding 1: the first LOOM-EFF-005 implementation counted unevaluated io_start() mentions (noexcept operator, decltype, sizeof operands), a false positive on valid code. Fixed by not descending into unevaluated operands in the effects body scanner; executed-verified zero Loom diagnostics on all six lanes."
+    }
+  ]
+}

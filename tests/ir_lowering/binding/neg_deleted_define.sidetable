@@ -1,0 +1,19 @@
+loom-side-table v1
+function "incr" "/home/anishogale/loom/tests/ir_lowering/references_exclusive.cpp:8:1:675"
+  return value unsupported copyable=0 linear=0 erasable=0 net=0 "void" "void"
+  object none
+  param 0 "x" exclusive-ref scalar copyable=1 linear=0 erasable=1 net=1 "int" "int &" "/home/anishogale/loom/tests/ir_lowering/references_exclusive.cpp:8:11:685"
+  effect pure ""
+end
+function "multi_return" "/home/anishogale/loom/tests/ir_lowering/references_exclusive.cpp:12:1:711"
+  return value scalar copyable=1 linear=0 erasable=1 net=1 "int" "int"
+  object none
+  param 0 "out" exclusive-ref scalar copyable=1 linear=0 erasable=1 net=1 "int" "int &" "/home/anishogale/loom/tests/ir_lowering/references_exclusive.cpp:12:18:728"
+  param 1 "c" value scalar copyable=1 linear=0 erasable=1 net=1 "bool" "bool" "/home/anishogale/loom/tests/ir_lowering/references_exclusive.cpp:12:28:738"
+  effect pure ""
+end
+function "references_demo" "/home/anishogale/loom/tests/ir_lowering/references_exclusive.cpp:21:1:818"
+  return value scalar copyable=1 linear=0 erasable=1 net=1 "int" "int"
+  object none
+  effect pure ""
+end

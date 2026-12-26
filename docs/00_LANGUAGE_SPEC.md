@@ -2,7 +2,7 @@
 
 **Baseline:** 0.1 (planning)  
 **Scope:** the initial value-semantic, alias-free C++20 subset  
-**Status:** normative planning contract; no implementation exists yet
+**Status:** normative contract. The Phase 1 C++20 frontend (checkers, public headers, consolidated driver, diagnostic catalog §8.3) is implemented as of 2026-12-25 — uncommitted, pending user review and personal commit; Phases 2–5 are not started. Section 10 governs any change to this document.
 
 ## 1. Conformance and terminology
 
@@ -46,13 +46,15 @@ The frontend uses an explicit, versioned allowlist for approved `std::` symbols 
 
 | Category | Initial contract |
 |---|---|
-| Scalars | `bool`, `char`, fixed-width signed and unsigned integers, and IEEE floating-point types, but only in widths and encodings supported by the pinned Clang/IVM combination. Phase 0 records that mapping; unsupported widths are rejected. Conversions follow C++20 and must have a defined Ivy lowering. |
-| Enumerations | Scoped and unscoped enums with fixed, representable underlying values; no reflective or RTTI use. |
+| Scalars | `bool`, `char`, and fixed-width signed/unsigned integer and IEEE floating-point types, but only in the widths and encodings approved by the Phase 0 scalar record (accepted 2026-12-25, `docs/evidence/phase-0/scalar-mapping.md`): `i8/u8/i16/u16/i32/u32` (ivm:n32 with widening; 8/16-bit types require explicit masking/sign-extension legalization after wrapping operations; `i32` arithmetic wraps mod 2³²), `f32` (ivm:f32), and `f64` (see below). `bool` is n32 0/1. Unsupported widths are rejected (LOOM-SCALAR-001): `u64`/`i64` as native scalars (a software `(n32,n32)` pair only if separately approved later), `__int128`, `long double`, and any odd width. Conversions follow C++20 and must have a defined Ivy lowering. |
+| Enumerations | Scoped and unscoped enums whose underlying type is an approved representable scalar width from the Phase 0 scalar record above; enum underlying-type widths outside the approved widths are rejected (LOOM-SCALAR-001). No reflective or RTTI use. |
 | Aggregates | Structs and classes whose fields are supported value types. No reference fields, mutable static fields, bit-field layout dependence, or uninitialized padding may affect semantics. |
 | Fixed arrays | `std::array` of a supported type. Bounds and indexing follow C++20; invalid access is outside defined Loom behavior. |
 | Tagged unions | `std::variant` whose alternatives are supported value types. Reference, pointer, and unsupported alternatives are forbidden. |
 | Owned nodes | `std::unique_ptr<T>` with the default deleter for a single supported `T`; approved construction, move, reset, destruction, and exclusive dereference only. |
 | Effect tokens | Only tokens declared by approved `inet/intrinsics.hpp` operations. They are linear-only and cannot be stored in general aggregates. |
+
+**`f64` is copyable-via-primitive, not linear-only.** `double` is heap-boxed in the IVM: every duplication lowers to an explicit `vi:f64:fork` primitive and every erasure to `vi:f64:drop` (pinned upstream `arithmetic.rs:143-144`, VineLang/vine @ `cf0c325`). Because a defined duplication primitive exists, `f64` is a **copyable** type under Section 1: `const double&` parameters and multiple uses of a `double` value remain valid, with copies made explicit per Section 4.2.
 
 Recursive trees MUST be expressible from aggregates, `std::variant`, and `std::unique_ptr`. `inet/tree.hpp` may provide conveniences only when those conveniences preserve these rules and have native C++20 reference behavior.
 
@@ -133,13 +135,15 @@ User-defined destructors and arbitrary RAII side effects are deferred. Loom MUST
 
 Overlap includes identical access paths, a whole object and its subobject, and alternative accesses that may denote the same active variant object. The checker MUST be conservative when C++ evaluation order, casts, templates, or member calls obscure the access path.
 
+**Row-7 allow-side deferral (closeout decision, 2026-12-25):** the allow side of the dynamic-indices row — accepting dynamic indices *with* a disjointness proof — is **explicitly deferred**. The Phase 1 alias checker attempts no disjointness proofs (conservative rejection only, LOOM-ALIAS-004), so no passing positive test for the allow side is authorable yet. Implementing a proof mechanism requires a specification change per Section 10; conservative rejection remains sound for v1 and is the enforced behavior until then.
+
 Mutation is permitted only through an owned local or an exclusive borrow. Read-only sharing does not permit mutation through another path during the call.
 
 ## 6. Functions, effects, and control flow
 
 1. Functions may use value parameters, approved reference parameters, and value returns. Multiple returns are merged into explicit output wires.
 2. Purity is computed from the function body and callee summaries. Missing summaries MUST NOT be treated as proof of purity.
-3. Observable I/O is available only through approved intrinsics. I/O uses an explicit linear effect token so ordering is represented in the net rather than left to thread scheduling.
+3. Observable I/O is available only through approved intrinsics. I/O uses an explicit linear effect token so ordering is represented in the net rather than left to thread scheduling. **Single entry-token rule (normative from 2026-12-25, closeout T-304; unevaluated-context clarification from the closeout Watchdog re-audit):** `inet::io_start()` creates the entry token of the effect chain; a function body MUST contain at most one **evaluated** `io_start()` call, and no **evaluated** `io_start()` call MAY appear inside a loop body (each iteration would create a fresh entry token). Unevaluated mentions — `noexcept` operator operands, `decltype` operands, `sizeof`/`alignof` expression arguments, and requires-expressions — create no effect token and are not counted. (`typeid` is moot: RTTI is independently banned.) Violations are diagnosed LOOM-EFF-005. The rule is enforced per function body in Phase 1; distinct functions may each create their own entry token. Dynamic single-IO-root enforcement across function calls (entry-path/call-graph analysis) is deferred to Phase 2/3 verification and MUST be treated as a mandatory check there.
 4. Structured `if`, `switch`, `for`, `while`, `do`, `return`, `break`, and `continue` are allowed when all values conform. Loops lower to explicit loop-carried input/output state and recursive or cyclic net structure.
 5. `std::variant` access lowers to tagged case structure. `std::visit` requires supported pure callables and a consistent result type. Accessing an inactive alternative with `std::get` is outside defined Loom behavior; no exception is implied.
 6. Approved `std::unique_ptr` dereference is an exclusive borrow of the pointee. Alias rules apply to the pointee and all other arguments. Allocation through approved construction lowers to net structure, not user-visible `malloc`.
@@ -156,6 +160,21 @@ The planned public headers have strict roles:
 
 No public operation is conformant until this specification records its signature, purity, ownership behavior, native C++20 reference behavior, and lowering. In particular, `@inet.erase` and `@inet.dup` are compiler-level operations, not permission for user code to duplicate linear-only values. Phase 1 MUST add the initial public API inventory and the exact Opaque-Builtin Boundary allowlist from Section 2.1 to this section before implementing those headers or checkers.
 
+**Process note (retroactive recording, 2026-12-25):** the Phase 1 lanes implemented `include/inet/tree.hpp`, `include/inet/intrinsics.hpp`, the `core.hpp` draft, and the checkers *before* this inventory was recorded here, reversing the order this section mandates. Sections 7.1–7.2 below record that inventory retroactively for user review; the deviation is acknowledged explicitly rather than disguised, and this inventory is normative from this edit forward.
+
+### 7.1 Initial public API inventory (Phase 1)
+
+- **`inet/core.hpp`** (promoted from the reviewed Lane C draft, `artifacts/proposals/core-hpp-draft.hpp`): compile-time API version constants (`inet::kApiVersionMajor`, `inet::kApiVersionMinor`) and the approved scalar aliases `inet::i8/u8/i16/u16/i32/u32/f32/f64` with the Section 3.1 encoding notes. Deliberately excluded: user-callable `@inet.dup`/`@inet.erase` (compiler-level operations only), thin wrappers around `std::` facilities (OD-3), and type-classification traits (frontend's job; would expand the Section 2.1 boundary surface).
+- **`inet/tree.hpp`**: `inet::Tree<T>` (value-semantic node: one `std::variant<T, inet::Branch<T>>` member), `inet::Branch<T>` (aggregate with two `std::unique_ptr<inet::Tree<T>>` children), `inet::make_leaf<T>(T value) -> Tree<T>` (pure, by-value), `inet::make_branch<T>(Tree<T>, Tree<T>) -> Tree<T>` (pure), `inet::is_leaf<T>(Tree<T>&) -> bool` (pure, exclusive borrow), `inet::depth<T>(Tree<T>&) -> std::uint32_t` (pure, recursive, exclusive borrow).
+- **`inet/intrinsics.hpp`**: `inet::IoToken` (linear-only, non-erasable I/O effect token; native representation is move-only with an opaque `std::uint32_t` payload — closeout T-304, 2026-12-25 — because an empty class loses its value parameters and return type in Clang CodeGen under the Itanium ABI, which would hide the token from the IR binding contract) and the approved I/O intrinsics: `io_start() -> IoToken`, `io_print_char(IoToken, std::uint32_t) -> IoToken`, `io_print_byte(IoToken, std::uint8_t) -> IoToken`, `io_flush(IoToken) -> IoToken`, `io_read_byte(IoToken, std::uint32_t&) -> IoToken`, `io_read_char(IoToken, std::uint32_t&) -> IoToken`, `io_finish(IoToken) -> void`. Each token-passing intrinsic consumes its input token and produces its output token under the linear contract (Sections 4.2.6 and 6.3); `io_finish` consumes the token at program end.
+
+### 7.2 Opaque-Builtin Boundary allowlist (Section 2.1, exact Phase 1 inventory)
+
+- **Approved `std::` symbols:** `std::unique_ptr<T>` (default deleter, single supported `T`; array form, custom deleters, `get`, `release` forbidden), `std::make_unique`, `std::variant` (supported value-type alternatives only), `std::array<T, N>` (supported element type, integral-constant-expression extent), `std::move` (ownership-transfer expression, Section 4.3), `std::get` (array/variant access), `std::visit` (supported pure callables, consistent result type).
+- **Approved `inet::` symbols:** the Section 7.1 inventory above.
+- Each entry's type contract, ownership class, aliasing behavior, approved template arguments, copyable/linear-only/erasable classification, purity and effects, native C++20 reference behavior, and lowering contract are recorded in the frontend allowlist (`src/frontend/opaque/OpaqueAllowlist.cpp`) and validated at call sites per Section 2.1. User-supplied template arguments, fields, lambdas, callbacks, and specializations remain fully checked; invalid user arguments fail cleanly at the user source location. Non-allowlisted `std::` symbols remain rejected (LOOM-STD-001); parsing a header is not evidence of approval. **Inventory status (resolved 2026-12-25, closeout T-304):** all Section 7.1 symbols — including the `inet/core.hpp` scalar aliases and API-version constants — are recorded in `OpaqueAllowlist.cpp`; the 10× LOOM-STD-012 false positives on `core.hpp`-including translation units under `-I` (T-301a `-I`/`-isystem` diff record) are eliminated, and `-I` remains the driver default (the `-isystem` switch was evaluated and not needed; `LOOM_INET_ISYSTEM=1` remains available for A/B re-verification). The drift check (`scripts/check_inet_drift.py`) verifies both directions: hardcoded `inet::` names in `src/` against header declarations, and every top-level header declaration against allowlist coverage.
+- **Opacity trust gating (normative from 2026-12-25, closeout T-304; closes the Watchdog phase-1 rule-3c finding):** opaque trust is gated on the canonical `include/inet/` path AND symbol identity — never on symbol identity alone. Declarations inside the canonical Loom public-header directory (`<LOOM_INCLUDE_DIR>/inet/`, `isInLoomPublicHeader`) are opaque header internals, pruned like system headers; their *use* is validated at the call site. A user file that declares an allowlisted `inet::` root inside `namespace inet` gains **no** opacity: every user-written declaration in `namespace std`/`inet` in a user file is diagnosed LOOM-STD-012 by the opaque lane, and the subset and effects lanes check such files fully (they prune only system headers, the canonical Loom headers, and library machinery — implicit instantiations, their members, and implicit compiler-generated declarations). Regression test: `tests/frontend_reject/opaque_user_inet_root.cpp` (an allowlisted-root redeclaration plus a banned raw pointer in the same user-file `namespace inet` fails both the namespace-violation and banned-feature checks).
+
 ## 8. Diagnostics and tooling
 
 1. Every rejection MUST include a stable machine-readable diagnostic code, primary source location, and a concise explanation. Relevant secondary locations SHOULD identify both sides of an alias or ownership conflict.
@@ -163,6 +182,27 @@ No public operation is conformant until this specification records its signature
 3. The Phase 1 diagnostic catalog MUST be appended here and used by `tests/frontend_reject/`.
 4. Valid programs SHOULD produce no Loom diagnostic. Standard Clang warnings remain distinct from subset errors.
 5. A generated compilation database must allow `clangd` to parse valid sources and public headers as C++20. Lack of custom Loom diagnostics inside `clangd` must be documented rather than represented as full custom integration.
+
+### 8.3 Phase 1 diagnostic catalog (normative from 2026-12-25)
+
+**Format.** `LOOM-<CAT>-NNN`, emitted with the code in fixed position as `[LOOM-<CAT>-NNN]`. Categories: `TYPE` (subset type/operation rules), `REF` (reference rules), `OWN` (ownership), `ALIAS` (call-site alias rules), `EFF` (effects), `STD` (opaque-boundary / standard-library boundary), `CTRL` (control flow), `SCALAR` (scalar widths).
+
+**Primary/secondary location rules.** Every rejection carries a primary source location (Section 8.1); a diagnostic emitted without one is a compiler bug and does not satisfy Section 8.1. Pinning per family: statement-level rejections pin the **first token of the enclosing statement** (e.g. LOOM-STD-001); participant-pair rejections (ALIAS, OWN) pin the **first participant**, with the other participant as a secondary note; escape rejections (LOOM-REF-007) pin the **escaping entity** — for a by-reference lambda capture, the captured id-expression. Normative pin for `tests/frontend_reject/escaping_reference_capture.cpp`: `LOOM-REF-007` primary **10:12** (the captured `r` in `[&r]`); this resolves the previously provisional 10:10 expectation and the test's manifest status moves from `provisional` to `proposed`. Listed secondary locations MUST be present (error or note, same code family).
+
+**Codes and emitting lane** (executed 2026-12-25; evidence `artifacts/phase-1/T-205-verify/FINAL-CORPUS-REPORT.md`):
+
+| Lane | Codes |
+|---|---|
+| `subset` | LOOM-TYPE-001 raw pointers (incl. member pointers, address-of, this-captures) · 002 pointer arithmetic · 003 `nullptr` value · 004 `void*` · 005 `reinterpret_cast` · 006 `const_cast` · 007 allocation functions · 008 unions · 009 (ext) C-style arrays · 016 (ext) `new` · 017 (ext) `delete` · 020 mutable globals · 021 `static` locals · 022 mutable static members · 023 `thread_local` · 024 volatile · 025 atomics · 026 inline assembly · 030 virtual functions · 031 virtual inheritance · 032 RTTI (`typeid`/`dynamic_cast`) · 033 exceptions · 034 user destructors · 035–038 user copy/move constructors and assignments · LOOM-REF-001 reference fields · 003 reference returns · 004 rvalue-ref parameters · LOOM-CTRL-001 `goto` · 002 (ext) structured bindings · LOOM-STD-002 `std::tuple`/`std::pair` · LOOM-SCALAR-001 unsupported scalar width · LOOM-EFF-001 effect token in aggregate |
+| `opaque` | LOOM-STD-001 non-allowlisted symbol · 003 unapproved smart pointer · 004 (ext) banned operation of an allowlisted symbol · 005 (ext) `std::get` target not array/variant · 006 (ext) `std::visit` argument not a variant · 010 invalid boundary argument (template-argument contract) · 011 invalid boundary callable (impure visitor) · 012 user declaration in an opaque namespace · LOOM-TYPE-010 `unique_ptr` custom deleter · 011 array form · 012 `get` · 013 `release` · 014 variant forbidden alternative · 015 unsupported pointee · LOOM-REF-002 reference-semantics container element |
+| `effects` | LOOM-EFF-002 token used outside its intrinsic contract · 003 unapproved external call (driver flag `RejectUnapprovedExternalCalls`; **default ON** in the consolidated driver since T-302, 2026-12-25 — `LOOM_EFF003=0` restores the opt-in default; corpus-verified clean) · 004 (ext) analysis did not converge · 005 multiple/loop `io_start()` entry tokens (single entry-token rule, §6.3 item 3; implemented T-304, 2026-12-25) |
+| `ownership` | LOOM-OWN-001 multiple uses of a linear-only value · 003 zero-use non-erasable value · 005 use-after-move · 006 exclusive-ref output undefined · 007 copy of a linear-only type (natively pre-empted under the mandated flags) · 008 (ext) ownership dataflow did not converge |
+| `alias` | LOOM-ALIAS-001 exclusive/exclusive overlap · 002 exclusive/read-only overlap · 003 whole object plus subobject · 004 dynamic indices without disjointness proof · 005 variant-alternative overlap · 006 unidentifiable object · LOOM-REF-005 read-only reference to linear-only type · 006 const member function on linear-only class · 007 reference parameter escape (return, field/global store, by-reference capture) |
+| `metadata` | emits no diagnostic codes (side-table builder) |
+
+**Extension codes.** Codes marked `(ext)` originate as lane extensions beyond the original test-author catalog; they are recorded here as canonical and MUST NOT be renumbered. New codes require a specification change per Section 10.
+
+**Reserved / assigned-pending.** LOOM-OWN-002 and LOOM-OWN-004 are reserved (effect-token scenarios; unassigned after the fix-attempt-2 catalog decision). LOOM-TYPE-050 (aggregate bit-field layout dependence, Section 3.1) is **implemented** (subset lane, conservative rejection of all bit-fields, T-302 2026-12-25; general layout-dependence analysis deferred).
 
 ## 9. Source-to-net semantic contract
 

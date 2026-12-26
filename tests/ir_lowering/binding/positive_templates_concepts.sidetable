@@ -1,0 +1,39 @@
+loom-side-table v1
+function "add" "/home/anishogale/loom/tests/ir_lowering/templates_concepts.cpp:9:1:657"
+  return value scalar copyable=1 linear=0 erasable=1 net=1 "int" "int"
+  object none
+  param 0 "a" value scalar copyable=1 linear=0 erasable=1 net=1 "int" "int" "/home/anishogale/loom/tests/ir_lowering/templates_concepts.cpp:9:7:663"
+  param 1 "b" value scalar copyable=1 linear=0 erasable=1 net=1 "int" "int" "/home/anishogale/loom/tests/ir_lowering/templates_concepts.cpp:9:12:668"
+  effect pure ""
+end
+function "add" "/home/anishogale/loom/tests/ir_lowering/templates_concepts.cpp:9:1:657"
+  return value scalar copyable=1 linear=0 erasable=1 net=1 "double" "double"
+  object none
+  param 0 "a" value scalar copyable=1 linear=0 erasable=1 net=1 "double" "double" "/home/anishogale/loom/tests/ir_lowering/templates_concepts.cpp:9:7:663"
+  param 1 "b" value scalar copyable=1 linear=0 erasable=1 net=1 "double" "double" "/home/anishogale/loom/tests/ir_lowering/templates_concepts.cpp:9:12:668"
+  effect pure ""
+end
+function "addc" "/home/anishogale/loom/tests/ir_lowering/templates_concepts.cpp:17:1:787"
+  return value scalar copyable=1 linear=0 erasable=1 net=1 "int" "int"
+  object none
+  param 0 "a" value scalar copyable=1 linear=0 erasable=1 net=1 "int" "int" "/home/anishogale/loom/tests/ir_lowering/templates_concepts.cpp:17:8:794"
+  param 1 "b" value scalar copyable=1 linear=0 erasable=1 net=1 "int" "int" "/home/anishogale/loom/tests/ir_lowering/templates_concepts.cpp:17:13:799"
+  effect pure ""
+end
+function "sq" "/home/anishogale/loom/tests/ir_lowering/templates_concepts.cpp:21:1:825"
+  return value scalar copyable=1 linear=0 erasable=1 net=1 "int" "int"
+  object none
+  param 0 "x" value scalar copyable=1 linear=0 erasable=1 net=1 "int" "int" "/home/anishogale/loom/tests/ir_lowering/templates_concepts.cpp:21:18:842"
+  effect pure ""
+end
+function "csq" "/home/anishogale/loom/tests/ir_lowering/templates_concepts.cpp:25:1:870"
+  return value scalar copyable=1 linear=0 erasable=1 net=1 "int" "int"
+  object none
+  param 0 "x" value scalar copyable=1 linear=0 erasable=1 net=1 "int" "int" "/home/anishogale/loom/tests/ir_lowering/templates_concepts.cpp:25:19:888"
+  effect pure ""
+end
+function "templates_demo" "/home/anishogale/loom/tests/ir_lowering/templates_concepts.cpp:32:1:979"
+  return value scalar copyable=1 linear=0 erasable=1 net=1 "int" "int"
+  object none
+  effect pure ""
+end

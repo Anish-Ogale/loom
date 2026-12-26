@@ -1,0 +1,1886 @@
+{
+  "schema": "loom-frontend-reject-manifest/v1",
+  "ticket": "T-204",
+  "role": "Lane D test_author",
+  "base_commit": "44b106671e960c4938acb831b545afe3ebd62ad4",
+  "derived_from": [
+    "docs/00_LANGUAGE_SPEC.md",
+    "docs/03_TESTING_AND_BENCHMARKS.md §3"
+  ],
+  "status_note": "Diagnostic codes are PROPOSED stable identifiers pending the official Phase 1 diagnostic catalog (spec §8.3 requires the catalog to be appended to docs/00_LANGUAGE_SPEC.md via the consolidated serialized-file ticket). See README.md. Renaming codes or rewriting tests to make an implementation pass requires a specification review (testing doc §3.3). Catalog reconciliation 2026-12-25 (fix attempt 2, orchestrator decision): LOOM-OWN-002 and LOOM-OWN-004 are RESERVED/UNASSIGNED (no lane emits them); the multiple-use-of-effect-token scenario is emitted as LOOM-OWN-001 and the unconsumed-at-scope-exit scenario as LOOM-OWN-003 with primary pinned at the scope exit - Lane B's emitter is the ground truth (artifacts/phase-1/T-202/runs/effect-token-confirmation.log; independently re-confirmed in artifacts/phase-1/T-204/laneB-ground-truth-fix2.log).",
+  "runner_defaults": {
+    "mode": "reject",
+    "checks": [
+      "stable-diagnostic-code (machine-readable, not a regex over prose)",
+      "exact-primary-file-line-column",
+      "secondary-locations-where-listed (both sides of alias/ownership conflicts)",
+      "no-crash-no-assertion-failure-no-hang",
+      "no-generic-unhandled-LLVM-error",
+      "no-output-artifact-represented-as-successful-compilation"
+    ],
+    "semantics": "Listed diagnostics are the REQUIRED MINIMUM. Additional diagnostics for the same forbidden construct are permitted and must be recorded. acceptable_native_rejection=true permits rejection by the mandated Clang flags (-fno-exceptions/-fno-rtti) or by deleted special members instead of a Loom diagnostic. alternative_codes lists codes accepted as the required code at the marked primary location. status=provisional tests MUST be skipped until the diagnostic catalog confirms the interpretation. status=provisional-skip tests MUST be skipped unconditionally (skip_reason records why; the test file is kept for future use).",
+    "location_convention": "1-based line and column of the first character of the marked token in the generated .cpp file (header comment included). Inline @expect comments mirror manifest.json."
+  },
+  "tests": [
+    {
+      "file": "raw_pointer_variable.cpp",
+      "title": "raw pointer variable declaration",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.2 (raw pointer types)"
+      ],
+      "focus": "LOOM-TYPE-001",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-TYPE-001",
+          "primary": {
+            "line": 10,
+            "column": 3
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "Declaration of a raw pointer variable. Clang unused-variable warnings are distinct from Loom diagnostics (spec §8.4)."
+    },
+    {
+      "file": "raw_pointer_arithmetic.cpp",
+      "title": "raw pointer arithmetic",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.2 (pointer arithmetic)"
+      ],
+      "focus": "LOOM-TYPE-002",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-TYPE-001",
+          "primary": {
+            "line": 9,
+            "column": 7
+          },
+          "secondary": []
+        },
+        {
+          "code": "LOOM-TYPE-002",
+          "primary": {
+            "line": 10,
+            "column": 12
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "Pointer arithmetic on a raw pointer parameter. The parameter declaration is itself a raw-pointer violation (LOOM-TYPE-001, also marked); the arithmetic is the focus. Additional diagnostics on the resulting pointer type are permitted (minimum-set semantics, see README.md)."
+    },
+    {
+      "file": "nullptr_value.cpp",
+      "title": "nullptr as a user value",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.2 (nullptr as a user value)"
+      ],
+      "focus": "LOOM-TYPE-003",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-TYPE-003",
+          "primary": {
+            "line": 10,
+            "column": 12
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "nullptr used as a user value is forbidden (spec §3.2)."
+    },
+    {
+      "file": "void_pointer.cpp",
+      "title": "void pointer",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.2 (void*)"
+      ],
+      "focus": "LOOM-TYPE-004",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-TYPE-004",
+          "primary": {
+            "line": 10,
+            "column": 3
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "void* is forbidden specifically; LOOM-TYPE-001 (raw pointer) may additionally fire on the same declaration. LOOM-TYPE-004 is the required specific code."
+    },
+    {
+      "file": "reinterpret_cast.cpp",
+      "title": "reinterpret_cast",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.2 (reinterpret_cast)"
+      ],
+      "focus": "LOOM-TYPE-005",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-TYPE-005",
+          "primary": {
+            "line": 11,
+            "column": 12
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "The cast result is a raw pointer; LOOM-TYPE-001 may additionally fire on the result type (minimum-set semantics)."
+    },
+    {
+      "file": "const_cast.cpp",
+      "title": "const_cast",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.2 (const_cast)"
+      ],
+      "focus": "LOOM-TYPE-006",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-TYPE-006",
+          "primary": {
+            "line": 11,
+            "column": 12
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "const_cast is forbidden (spec §3.2). The address-of operand and the pointer result may draw additional LOOM-TYPE-001 diagnostics (minimum-set semantics); the cast is the focus."
+    },
+    {
+      "file": "allocation_functions.cpp",
+      "title": "allocation functions (malloc/calloc/realloc/free)",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.2 (malloc, calloc, realloc, free)"
+      ],
+      "focus": "LOOM-TYPE-007",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-TYPE-007",
+          "primary": {
+            "line": 12,
+            "column": 3
+          },
+          "secondary": []
+        },
+        {
+          "code": "LOOM-TYPE-007",
+          "primary": {
+            "line": 13,
+            "column": 3
+          },
+          "secondary": []
+        },
+        {
+          "code": "LOOM-TYPE-007",
+          "primary": {
+            "line": 14,
+            "column": 3
+          },
+          "secondary": []
+        },
+        {
+          "code": "LOOM-TYPE-007",
+          "primary": {
+            "line": 15,
+            "column": 3
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "Each allocation-function call is a separate required diagnostic (four markers, same code). The nullptr arguments and <cstdlib> symbols may draw additional diagnostics (LOOM-TYPE-003, LOOM-STD-001); minimum-set semantics applies. User-visible new/delete expressions are NOT covered here - see PENDING.md (catalog decision needed)."
+    },
+    {
+      "file": "unique_ptr_custom_deleter.cpp",
+      "title": "std::unique_ptr with custom deleter",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.2 (unique_ptr custom deleters)",
+        "00_LANGUAGE_SPEC.md §2.1 (user code remains checked)"
+      ],
+      "focus": "LOOM-TYPE-010",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-TYPE-001",
+          "primary": {
+            "line": 12,
+            "column": 19
+          },
+          "secondary": []
+        },
+        {
+          "code": "LOOM-TYPE-010",
+          "primary": {
+            "line": 16,
+            "column": 3
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "Custom deleters are forbidden (spec §3.2). A user deleter necessarily names a raw pointer in user code, which remains recursively checked (spec §2.1) - LOOM-TYPE-001 is marked at the deleter parameter as a second required diagnostic. Focus: LOOM-TYPE-010 at the unique_ptr declaration."
+    },
+    {
+      "file": "unique_ptr_array_form.cpp",
+      "title": "std::unique_ptr array form",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.2 (unique_ptr array form)"
+      ],
+      "focus": "LOOM-TYPE-011",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-TYPE-011",
+          "primary": {
+            "line": 12,
+            "column": 3
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "unique_ptr<T[]> is forbidden (spec §3.2; deferred backlog)."
+    },
+    {
+      "file": "unique_ptr_get.cpp",
+      "title": "std::unique_ptr::get",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.2 (unique_ptr get)"
+      ],
+      "focus": "LOOM-TYPE-012",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-TYPE-012",
+          "primary": {
+            "line": 13,
+            "column": 14
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "get() exposes an unowned pointer and is forbidden (spec §3.2). std::make_unique is APPROVED as the construction spelling (user decision 2026-12-25). The returned raw pointer may additionally draw LOOM-TYPE-001."
+    },
+    {
+      "file": "unique_ptr_release.cpp",
+      "title": "std::unique_ptr::release",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.2 (unique_ptr release)"
+      ],
+      "focus": "LOOM-TYPE-013",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-TYPE-013",
+          "primary": {
+            "line": 13,
+            "column": 14
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "release() exposes an unowned pointer and unspecified deletion behavior; forbidden (spec §3.2). std::make_unique is APPROVED as the construction spelling (user decision 2026-12-25)."
+    },
+    {
+      "file": "reference_field.cpp",
+      "title": "reference as an aggregate field",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.2 (references as fields)",
+        "00_LANGUAGE_SPEC.md §3.1 (aggregates: no reference fields)"
+      ],
+      "focus": "LOOM-REF-001",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-REF-001",
+          "primary": {
+            "line": 10,
+            "column": 3
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "Reference fields are forbidden (spec §3.1/§3.2) and are also an escape vector for reference parameters (spec §5.1)."
+    },
+    {
+      "file": "reference_wrapper_element.cpp",
+      "title": "reference semantics as a container/variant element",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.2 (references as container elements)"
+      ],
+      "focus": "LOOM-REF-002",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-REF-002",
+          "primary": {
+            "line": 14,
+            "column": 16
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "Direct reference types as container/variant elements are ill-formed C++20, so the spec §3.2 'references as container elements' rule is exercised through std::reference_wrapper (reference semantics as a variant alternative). LOOM-STD-001 may additionally fire on the non-allowlisted <functional> symbols; minimum-set semantics applies."
+    },
+    {
+      "file": "reference_return.cpp",
+      "title": "reference return value / escaping reference via return",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.2 (references as return values)",
+        "00_LANGUAGE_SPEC.md §5.1 (reference parameters may not escape through returns)"
+      ],
+      "focus": "LOOM-REF-003",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-REF-003",
+          "primary": {
+            "line": 9,
+            "column": 1
+          },
+          "secondary": []
+        },
+        {
+          "code": "LOOM-REF-007",
+          "primary": {
+            "line": 10,
+            "column": 3
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "Two required diagnostics: LOOM-REF-003 at the reference return type and LOOM-REF-007 at the escaping return statement (spec §5.1 lists returns as a forbidden escape vector)."
+    },
+    {
+      "file": "rvalue_ref_parameter.cpp",
+      "title": "user-declared rvalue-reference parameter",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.2 (rvalue-reference parameters)"
+      ],
+      "focus": "LOOM-REF-004",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-REF-004",
+          "primary": {
+            "line": 9,
+            "column": 8
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "The only approved rvalue-reference use is the implementation of approved move operations, and user-provided special members are themselves forbidden (spec §3.2), so no user-declared && parameter is conformant."
+    },
+    {
+      "file": "const_ref_linear_only.cpp",
+      "title": "read-only reference to a linear-only type",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.2 (read-only reference parameters whose referred-to type is linear-only)",
+        "00_LANGUAGE_SPEC.md §5.1 (const T& requires copyable T)"
+      ],
+      "focus": "LOOM-REF-005",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-REF-005",
+          "primary": {
+            "line": 11,
+            "column": 8
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "Read-only reference parameters whose referred-to type is linear-only are rejected and deferred (spec §3.2/§5.1). std::unique_ptr<int> is linear-only (spec §1)."
+    },
+    {
+      "file": "const_member_on_linear_only.cpp",
+      "title": "const member function on a linear-only class",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.2 (const member functions on linear-only classes)",
+        "00_LANGUAGE_SPEC.md §5.1 (implicit object parameter)"
+      ],
+      "focus": "LOOM-REF-006",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-REF-006",
+          "primary": {
+            "line": 14,
+            "column": 3
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "Box is linear-only (contains std::unique_ptr). Const member functions on linear-only classes are rejected even when the body does not touch the owned field (spec §5.1); non-const member functions on such classes are allowed - see tests/ir_lowering/member_functions.cpp."
+    },
+    {
+      "file": "escaping_reference_capture.cpp",
+      "title": "reference parameter captured by a lambda",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §5.1 (reference parameters may not escape through captures)"
+      ],
+      "focus": "LOOM-REF-007",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-REF-007",
+          "primary": {
+            "line": 10,
+            "column": 12
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "PINNED 2026-12-25 by spec §8.3 catalog decision: primary location for LOOM-REF-007 capture escapes is the captured id-expression (the `r` in `[&r]`, 10:12), resolving the previously provisional 10:10 expectation. Executed evidence: alias lane emits LOOM-REF-007 @10:12 (artifacts/phase-1/T-205-verify/FINAL-CORPUS-REPORT.md §5.5)."
+    },
+    {
+      "file": "mutable_global.cpp",
+      "title": "mutable global variable",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.2 (mutable global or namespace-scope variables)"
+      ],
+      "focus": "LOOM-TYPE-020",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-TYPE-020",
+          "primary": {
+            "line": 9,
+            "column": 1
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "Mutable namespace-scope variables are forbidden. Contrast tests/ir_lowering/immutable_globals.cpp (immutable constexpr/const globals are allowed)."
+    },
+    {
+      "file": "static_local.cpp",
+      "title": "static local variable",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.2 (static local variables)"
+      ],
+      "focus": "LOOM-TYPE-021",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-TYPE-021",
+          "primary": {
+            "line": 10,
+            "column": 3
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "static local variables are forbidden (spec §3.2)."
+    },
+    {
+      "file": "mutable_static_member.cpp",
+      "title": "mutable static data member",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.2 (mutable static data members)"
+      ],
+      "focus": "LOOM-TYPE-022",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-TYPE-022",
+          "primary": {
+            "line": 10,
+            "column": 3
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "Mutable static data members are forbidden; stateless static member functions remain allowed (spec §3.2) - see tests/ir_lowering/member_functions.cpp."
+    },
+    {
+      "file": "thread_local_global.cpp",
+      "title": "thread_local variable",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.2 (thread_local)"
+      ],
+      "focus": "LOOM-TYPE-023",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-TYPE-023",
+          "primary": {
+            "line": 9,
+            "column": 1
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "thread_local is forbidden (spec §3.2)."
+    },
+    {
+      "file": "volatile_access.cpp",
+      "title": "volatile access",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.2 (volatile accesses)"
+      ],
+      "focus": "LOOM-TYPE-024",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-TYPE-024",
+          "primary": {
+            "line": 10,
+            "column": 3
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "Volatile accesses are forbidden (spec §3.2). A volatile local is used here so the mutable-global rule is not the primary violation."
+    },
+    {
+      "file": "atomics.cpp",
+      "title": "atomics (std::atomic)",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.2 (atomics)"
+      ],
+      "focus": "LOOM-TYPE-025",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [
+        "LOOM-STD-001"
+      ],
+      "diagnostics": [
+        {
+          "code": "LOOM-TYPE-025",
+          "primary": {
+            "line": 12,
+            "column": 3
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "Atomics are forbidden (spec §3.2). LOOM-STD-001 (non-allowlisted std symbol) is an acceptable alternative code for the same construct (see manifest alternative_codes)."
+    },
+    {
+      "file": "inline_assembly.cpp",
+      "title": "inline assembly",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.2 (inline assembly)"
+      ],
+      "focus": "LOOM-TYPE-026",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-TYPE-026",
+          "primary": {
+            "line": 10,
+            "column": 3
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "GNU inline assembly. Clang parses asm as an extension in -std=c++20 mode, so the Loom frontend MUST reject it with a source-located diagnostic (spec §3.2: unsupported constructs MUST produce a source-located diagnostic)."
+    },
+    {
+      "file": "virtual_function.cpp",
+      "title": "virtual function",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.2 (virtual functions)"
+      ],
+      "focus": "LOOM-TYPE-030",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-TYPE-030",
+          "primary": {
+            "line": 10,
+            "column": 3
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "Virtual functions are forbidden (spec §3.2)."
+    },
+    {
+      "file": "virtual_inheritance.cpp",
+      "title": "virtual inheritance",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.2 (virtual inheritance)"
+      ],
+      "focus": "LOOM-TYPE-031",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-TYPE-031",
+          "primary": {
+            "line": 13,
+            "column": 18
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "Virtual inheritance is forbidden (spec §3.2)."
+    },
+    {
+      "file": "rtti_typeid.cpp",
+      "title": "RTTI (typeid)",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.2 (RTTI)",
+        "00_LANGUAGE_SPEC.md §2.1 (-fno-rtti)"
+      ],
+      "focus": "LOOM-TYPE-032",
+      "status": "proposed",
+      "acceptable_native_rejection": true,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-TYPE-032",
+          "primary": {
+            "line": 16,
+            "column": 10
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "The mandated driver flags include -fno-rtti (spec §2.1), so Clang may reject this natively; acceptable_native_rejection=true. If the Loom frontend checks RTTI itself, LOOM-TYPE-032 is required at the marked location. dynamic_cast falls under the same rule (and additionally requires virtual functions, themselves forbidden)."
+    },
+    {
+      "file": "exception_throw.cpp",
+      "title": "exceptions (throw)",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.2 (exceptions)",
+        "00_LANGUAGE_SPEC.md §2.1 (-fno-exceptions)"
+      ],
+      "focus": "LOOM-TYPE-033",
+      "status": "proposed",
+      "acceptable_native_rejection": true,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-TYPE-033",
+          "primary": {
+            "line": 10,
+            "column": 3
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "The mandated driver flags include -fno-exceptions (spec §2.1), so Clang may reject this natively; acceptable_native_rejection=true. If reachable by the Loom frontend, LOOM-TYPE-033 is required. try/catch blocks fall under the same rule."
+    },
+    {
+      "file": "goto_statement.cpp",
+      "title": "goto statement",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.2 (goto)",
+        "00_LANGUAGE_SPEC.md §6.4 (structured control flow only)"
+      ],
+      "focus": "LOOM-CTRL-001",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-CTRL-001",
+          "primary": {
+            "line": 11,
+            "column": 5
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "goto is forbidden; only structured control flow is allowed (spec §3.2/§6.4)."
+    },
+    {
+      "file": "user_destructor.cpp",
+      "title": "user-defined destructor",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.2 (user-defined destructors)",
+        "00_LANGUAGE_SPEC.md §4.4 (RAII deferred)"
+      ],
+      "focus": "LOOM-TYPE-034",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-TYPE-034",
+          "primary": {
+            "line": 10,
+            "column": 3
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "User-defined destructors and arbitrary RAII side effects are deferred (spec §3.2/§4.4)."
+    },
+    {
+      "file": "user_copy_constructor.cpp",
+      "title": "user-provided copy constructor",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.2 (user-provided copy/move constructors)"
+      ],
+      "focus": "LOOM-TYPE-035",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-TYPE-035",
+          "primary": {
+            "line": 12,
+            "column": 3
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "User-provided copy constructors are forbidden; approved library types have explicit semantics instead (spec §3.2)."
+    },
+    {
+      "file": "user_move_constructor.cpp",
+      "title": "user-provided move constructor",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.2 (user-provided copy/move constructors)"
+      ],
+      "focus": "LOOM-TYPE-036",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-TYPE-036",
+          "primary": {
+            "line": 12,
+            "column": 3
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "LOOM-REF-004 may additionally fire on the && parameter; the special-member code is the focus (spec §3.2)."
+    },
+    {
+      "file": "user_copy_assignment.cpp",
+      "title": "user-provided copy assignment operator",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.2 (user-provided copy/move assignment operators)"
+      ],
+      "focus": "LOOM-TYPE-037",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-TYPE-037",
+          "primary": {
+            "line": 12,
+            "column": 3
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "User-provided copy assignment operators are forbidden (spec §3.2)."
+    },
+    {
+      "file": "user_move_assignment.cpp",
+      "title": "user-provided move assignment operator",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.2 (user-provided copy/move assignment operators)"
+      ],
+      "focus": "LOOM-TYPE-038",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-TYPE-038",
+          "primary": {
+            "line": 12,
+            "column": 3
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "User-provided move assignment operators are forbidden (spec §3.2). LOOM-REF-004 may additionally fire on the && parameter."
+    },
+    {
+      "file": "std_vector.cpp",
+      "title": "unapproved standard container (std::vector)",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.2 (unapproved standard-library containers)",
+        "00_LANGUAGE_SPEC.md §2.1 (no blanket standard-library exemption)"
+      ],
+      "focus": "LOOM-STD-001",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-STD-001",
+          "primary": {
+            "line": 12,
+            "column": 3
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "Unapproved standard-library container. Parsing <vector> successfully is not evidence of approval (spec §2.1)."
+    },
+    {
+      "file": "std_tuple_pair.cpp",
+      "title": "std::tuple and std::pair (deferred)",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.2 (std::tuple and std::pair deferred)"
+      ],
+      "focus": "LOOM-STD-002",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-STD-002",
+          "primary": {
+            "line": 13,
+            "column": 3
+          },
+          "secondary": []
+        },
+        {
+          "code": "LOOM-STD-002",
+          "primary": {
+            "line": 14,
+            "column": 3
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "std::tuple and std::pair are explicitly deferred until added to the specification (spec §3.2); two required diagnostics."
+    },
+    {
+      "file": "std_shared_ptr.cpp",
+      "title": "unapproved smart pointer (std::shared_ptr)",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.2 (unapproved smart pointers)",
+        "00_LANGUAGE_SPEC.md §4.4 (no hidden reference counting)"
+      ],
+      "focus": "LOOM-STD-003",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-STD-003",
+          "primary": {
+            "line": 12,
+            "column": 3
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "Unapproved smart pointer; Loom MUST NOT hide reference counting inside an approved type (spec §4.4)."
+    },
+    {
+      "file": "std_streams.cpp",
+      "title": "unapproved streams (std::cout)",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.2 (streams)",
+        "00_LANGUAGE_SPEC.md §6.3 (I/O only through approved intrinsics)"
+      ],
+      "focus": "LOOM-STD-001",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-STD-001",
+          "primary": {
+            "line": 12,
+            "column": 3
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "Streams are unapproved; observable I/O is available only through approved intrinsics with explicit linear effect tokens (spec §6.3)."
+    },
+    {
+      "file": "std_thread.cpp",
+      "title": "unapproved concurrency facility (std::thread)",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.2 (concurrency facilities)"
+      ],
+      "focus": "LOOM-STD-001",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-STD-001",
+          "primary": {
+            "line": 12,
+            "column": 3
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "Concurrency facilities are unapproved (spec §3.2)."
+    },
+    {
+      "file": "opaque_invalid_template_arg.cpp",
+      "title": "invalid user template argument to an allowlisted facility",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §2.1 (user-supplied template arguments remain checked; fail at the user source location)"
+      ],
+      "focus": "LOOM-STD-010",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-TYPE-001",
+          "primary": {
+            "line": 12,
+            "column": 3
+          },
+          "secondary": []
+        },
+        {
+          "code": "LOOM-STD-010",
+          "primary": {
+            "line": 16,
+            "column": 29
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "Opaque-Builtin Boundary (spec §2.1): the allowlisted facility body is not recursively diagnosed, but the user-supplied template argument IS checked and MUST fail at the user source location. Two required diagnostics: LOOM-TYPE-001 at the user's field declaration and LOOM-STD-010 at the user-written template argument."
+    },
+    {
+      "file": "opaque_invalid_variant_alternative.cpp",
+      "title": "invalid user-supplied variant alternative",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §2.1 (every std::variant alternative remains checked)"
+      ],
+      "focus": "LOOM-STD-010",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-TYPE-001",
+          "primary": {
+            "line": 12,
+            "column": 3
+          },
+          "secondary": []
+        },
+        {
+          "code": "LOOM-STD-010",
+          "primary": {
+            "line": 16,
+            "column": 16
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "Every std::variant alternative supplied by the user remains checked (spec §2.1) and must fail at the user location, not be hidden by library opacity."
+    },
+    {
+      "file": "opaque_invalid_array_element.cpp",
+      "title": "invalid user-supplied std::array element type",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §2.1 (the element type and extent of std::array remain checked)"
+      ],
+      "focus": "LOOM-STD-010",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-TYPE-001",
+          "primary": {
+            "line": 12,
+            "column": 3
+          },
+          "secondary": []
+        },
+        {
+          "code": "LOOM-STD-010",
+          "primary": {
+            "line": 16,
+            "column": 14
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "The element type of std::array supplied by the user remains checked (spec §2.1)."
+    },
+    {
+      "file": "opaque_visitor_impure.cpp",
+      "title": "impure user visitor passed to std::visit",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §2.1 (visitor callables remain checked)",
+        "00_LANGUAGE_SPEC.md §6.5 (std::visit requires supported pure callables)"
+      ],
+      "focus": "LOOM-STD-011",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-STD-011",
+          "primary": {
+            "line": 14,
+            "column": 5
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "std::visit requires supported pure callables (spec §6.5). The visitor body is user code and remains checked at the user location even though std::visit is allowlisted; the impure std::cout call inside the visitor MUST fail at the marked user location (LOOM-STD-011), not be hidden by library opacity (spec §2.1). LOOM-STD-001 may additionally fire on std::cout."
+    },
+    {
+      "file": "opaque_visitor_inconsistent_result.cpp",
+      "title": "std::visit with inconsistent visitor result type",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §6.5 (consistent result type)"
+      ],
+      "focus": "LOOM-STD-011",
+      "status": "proposed",
+      "acceptable_native_rejection": true,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-STD-011",
+          "primary": {
+            "line": 17,
+            "column": 10
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "std::visit requires a consistent result type (spec §6.5); inconsistent visitor result types are ill-formed in native C++20 as well, so acceptable_native_rejection=true. If the Loom frontend reaches this check, LOOM-STD-011 is required at the marked call."
+    },
+    {
+      "file": "opaque_user_specialization.cpp",
+      "title": "user-written specialization of a std facility",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §2.1 (user-written specializations remain checked)"
+      ],
+      "focus": "LOOM-STD-012",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-STD-012",
+          "primary": {
+            "line": 16,
+            "column": 1
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "User-written specializations used with allowlisted facilities remain fully checked (spec §2.1). The specialization body necessarily names a raw pointer (unmarked additional diagnostics permitted under minimum-set semantics); the required diagnostic is LOOM-STD-012 at the specialization declaration."
+    },
+    {
+      "file": "variant_pointer_alternative.cpp",
+      "title": "std::variant with a pointer alternative",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.1 (tagged unions: reference, pointer, and unsupported alternatives are forbidden)"
+      ],
+      "focus": "LOOM-TYPE-014",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-TYPE-014",
+          "primary": {
+            "line": 12,
+            "column": 3
+          },
+          "secondary": []
+        },
+        {
+          "code": "LOOM-TYPE-001",
+          "primary": {
+            "line": 12,
+            "column": 16
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "std::variant alternatives must be supported value types; pointer alternatives are forbidden (spec §3.1). Two required diagnostics: LOOM-TYPE-014 at the variant usage and LOOM-TYPE-001 at the pointer alternative."
+    },
+    {
+      "file": "unique_ptr_unsupported_pointee.cpp",
+      "title": "std::unique_ptr with an unsupported pointee type",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.1 (owned nodes: unique_ptr<T> for a single supported T)"
+      ],
+      "focus": "LOOM-TYPE-015",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-TYPE-015",
+          "primary": {
+            "line": 12,
+            "column": 3
+          },
+          "secondary": []
+        },
+        {
+          "code": "LOOM-TYPE-001",
+          "primary": {
+            "line": 12,
+            "column": 19
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "std::unique_ptr<T> requires a single supported T (spec §3.1); a pointer pointee is unsupported. Two required diagnostics: LOOM-TYPE-015 at the unique_ptr usage and LOOM-TYPE-001 at the pointee."
+    },
+    {
+      "file": "alias_exclusive_exclusive_same.cpp",
+      "title": "alias: two exclusive references to the same object",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §5.2 (row: two exclusive references to the same object - Reject)"
+      ],
+      "focus": "LOOM-ALIAS-001",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-ALIAS-001",
+          "primary": {
+            "line": 13,
+            "column": 5
+          },
+          "secondary": [
+            {
+              "line": 13,
+              "column": 8
+            }
+          ]
+        }
+      ],
+      "notes": "Spec §5.2 row 1: two exclusive references to the same object - Reject. Primary at the first argument, secondary at the second; both sides of the conflict must be identified (spec §8.1). Untouched exclusive parameters pass their input through as output (spec §5.1), so f's empty body is conformant."
+    },
+    {
+      "file": "alias_exclusive_readonly_same.cpp",
+      "title": "alias: exclusive plus read-only reference to the same object",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §5.2 (row: exclusive and read-only reference to the same object - Reject)"
+      ],
+      "focus": "LOOM-ALIAS-002",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-ALIAS-002",
+          "primary": {
+            "line": 13,
+            "column": 5
+          },
+          "secondary": [
+            {
+              "line": 13,
+              "column": 8
+            }
+          ]
+        }
+      ],
+      "notes": "Spec §5.2 row 2: an exclusive and a read-only reference to the same object - Reject. Both locations marked."
+    },
+    {
+      "file": "alias_whole_object_and_field.cpp",
+      "title": "alias: whole object plus one of its fields",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §5.2 (row: whole object plus any field with any exclusive participant - Reject)"
+      ],
+      "focus": "LOOM-ALIAS-003",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-ALIAS-003",
+          "primary": {
+            "line": 18,
+            "column": 5
+          },
+          "secondary": [
+            {
+              "line": 18,
+              "column": 8
+            }
+          ]
+        }
+      ],
+      "notes": "Spec §5.2 row 5: whole object plus any field of that object, with any exclusive participant - Reject. Positive counterpart for proven-disjoint fields: tests/ir_lowering/alias_disjoint_fields.cpp."
+    },
+    {
+      "file": "alias_dynamic_array_indices.cpp",
+      "title": "alias: array elements with dynamic indices and no disjointness proof",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §5.2 (row: array elements with dynamic indices - allow only with proof of disjointness)"
+      ],
+      "focus": "LOOM-ALIAS-004",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-ALIAS-004",
+          "primary": {
+            "line": 14,
+            "column": 5
+          },
+          "secondary": [
+            {
+              "line": 14,
+              "column": 13
+            }
+          ]
+        }
+      ],
+      "notes": "Spec §5.2 row 7: array elements with dynamic indices are allowed only with a proof of disjointness; none exists here - Reject. Positive counterpart with distinct constant indices: tests/ir_lowering/alias_disjoint_fields.cpp."
+    },
+    {
+      "file": "alias_variant_overlap.cpp",
+      "title": "alias: variant alternative accesses that may denote the same active object",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §5.2 (overlap includes alternative accesses that may denote the same active variant object)"
+      ],
+      "focus": "LOOM-ALIAS-005",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-ALIAS-005",
+          "primary": {
+            "line": 14,
+            "column": 5
+          },
+          "secondary": [
+            {
+              "line": 14,
+              "column": 23
+            }
+          ]
+        }
+      ],
+      "notes": "Spec §5.2: overlap includes alternative accesses that may denote the same active variant object - Reject. Accessing an inactive alternative is separately outside defined Loom behavior (spec §6.5); the alias checker MUST be conservative here."
+    },
+    {
+      "file": "alias_unidentifiable_object.cpp",
+      "title": "alias: reference whose object cannot be identified conservatively",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §5.2 (row: any reference whose object cannot be identified conservatively - Reject; checker MUST be conservative)"
+      ],
+      "focus": "LOOM-ALIAS-006",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-ALIAS-006",
+          "primary": {
+            "line": 14,
+            "column": 5
+          },
+          "secondary": [
+            {
+              "line": 14,
+              "column": 26
+            }
+          ]
+        }
+      ],
+      "notes": "Spec §5.2 row 8 and the conservatism requirement: the checker MUST be conservative when evaluation order or expressions obscure the access path. The conditional operator obscures which element the first argument denotes, and it may alias the second argument."
+    },
+    {
+      "file": "alias_pointee_overlap.cpp",
+      "title": "alias: two exclusive borrows of the same unique_ptr pointee",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §6.6 (alias rules apply to the pointee and all other arguments)",
+        "00_LANGUAGE_SPEC.md §5.2 (row 1)"
+      ],
+      "focus": "LOOM-ALIAS-001",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-ALIAS-001",
+          "primary": {
+            "line": 15,
+            "column": 5
+          },
+          "secondary": [
+            {
+              "line": 15,
+              "column": 9
+            }
+          ]
+        }
+      ],
+      "notes": "Spec §6.6: approved unique_ptr dereference is an exclusive borrow of the pointee, and the alias rules apply to the pointee and all other arguments. Two exclusive borrows of the same pointee in one call - Reject."
+    },
+    {
+      "file": "linear_use_after_move.cpp",
+      "title": "use-after-move of a linear-only value",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §4.3 (after a move the source local is consumed and MUST NOT be read)"
+      ],
+      "focus": "LOOM-OWN-005",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-OWN-005",
+          "primary": {
+            "line": 17,
+            "column": 11
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "Spec §4.3: after a move the source local is consumed and MUST NOT be read. Native C++ parses this (dereferencing a moved-from unique_ptr is runtime UB, not a parse error), so the Loom diagnostic is required: acceptable_native_rejection=false."
+    },
+    {
+      "file": "linear_multiple_move.cpp",
+      "title": "multiple uses of a linear-only value",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §4.2.5 (a multiple use of a linear-only value is a compile-time error, never an implicit delta)"
+      ],
+      "focus": "LOOM-OWN-001",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [
+        "LOOM-OWN-005"
+      ],
+      "diagnostics": [
+        {
+          "code": "LOOM-OWN-001",
+          "primary": {
+            "line": 16,
+            "column": 19
+          },
+          "secondary": [
+            {
+              "line": 16,
+              "column": 5
+            }
+          ]
+        }
+      ],
+      "notes": "Spec §4.2.5: a multiple use of a linear-only value is a compile-time error, never an implicit δ. Primary at the second use, secondary at the first. LOOM-OWN-005 (use-after-move) is an acceptable alternative code for the second use."
+    },
+    {
+      "file": "undefined_reference_output.cpp",
+      "title": "exclusive reference output undefined on a normal return path",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §5.1 (exclusive T& is an output on every normal return)",
+        "01_ARCHITECTURE.md §5.3 (reject an output undefined on any normal path)"
+      ],
+      "focus": "LOOM-OWN-006",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-OWN-006",
+          "primary": {
+            "line": 16,
+            "column": 13
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "Spec §5.1 + architecture §5.3: an exclusive T& parameter is an output on every normal return; an output that is undefined on any normal path MUST be rejected. On the c==true path the referent is moved-from, so the output wire is undefined. Primary marked at the consuming move; the catalog may pin the primary to the affected return path - the required assertion is the code plus a location inside this function. Path-sensitive: the c==false path passes the input through and is conformant on its own."
+    },
+    {
+      "file": "copy_of_linear_only.cpp",
+      "title": "copy of a linear-only type",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §4.2.4 (linear-only fields make the containing type non-copyable)"
+      ],
+      "focus": "LOOM-OWN-007",
+      "status": "proposed",
+      "acceptable_native_rejection": true,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-OWN-007",
+          "primary": {
+            "line": 13,
+            "column": 3
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "Copying a linear-only type: native C++ deletes the unique_ptr copy constructor, so Clang rejects this natively (acceptable_native_rejection=true). If the Loom frontend reaches the check, LOOM-OWN-007 is required (spec §4.2.4)."
+    },
+    {
+      "file": "union_type.cpp",
+      "title": "union",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.2 (unions)"
+      ],
+      "focus": "LOOM-TYPE-008",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-TYPE-008",
+          "primary": {
+            "line": 9,
+            "column": 1
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "Unions are forbidden (spec §3.2); tagged unions are expressed with std::variant instead (spec §3.1)."
+    },
+    {
+      "file": "aggregate_bitfield.cpp",
+      "title": "bit-field in an aggregate",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.1 (aggregates: no bit-field layout dependence may affect semantics)"
+      ],
+      "focus": "LOOM-TYPE-050",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-TYPE-050",
+          "primary": {
+            "line": 10,
+            "column": 3
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "IMPLEMENTED 2026-12-25 (T-302): subset checker rejects bit-fields conservatively with LOOM-TYPE-050 at the field declaration (spec §3.1; spec §8.3 catalog assigns TYPE-050)."
+    },
+    {
+      "file": "scalar_uint64.cpp",
+      "title": "unsupported scalar width: uint64_t",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.1 (unsupported widths are rejected)",
+        "docs/evidence/phase-0/scalar-mapping.md §2 (u64/i64 rejected as native scalars)"
+      ],
+      "focus": "LOOM-SCALAR-001",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-SCALAR-001",
+          "primary": {
+            "line": 12,
+            "column": 3
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "Rejected per the approved Phase 0 scalar mapping (docs/evidence/phase-0/scalar-mapping.md §2: u64/i64 rejected as native scalars; software pair only if separately approved later). The spec §3.1 fold-in of the scalar clarifications is a pending serialized-file ticket."
+    },
+    {
+      "file": "scalar_int64.cpp",
+      "title": "unsupported scalar width: int64_t",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.1 (unsupported widths are rejected)",
+        "docs/evidence/phase-0/scalar-mapping.md §2"
+      ],
+      "focus": "LOOM-SCALAR-001",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-SCALAR-001",
+          "primary": {
+            "line": 12,
+            "column": 3
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "Same approved mapping as scalar_uint64.cpp: i64 rejected as a native scalar."
+    },
+    {
+      "file": "scalar_int128.cpp",
+      "title": "unsupported scalar width: __int128",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.1 (unsupported widths are rejected)",
+        "docs/evidence/phase-0/scalar-mapping.md §2 (i128 rejected)"
+      ],
+      "focus": "LOOM-SCALAR-001",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-SCALAR-001",
+          "primary": {
+            "line": 10,
+            "column": 3
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "__int128 is a Clang extension that parses under -std=c++20; no approved Ivy lowering exists (scalar-mapping §2: odd widths and i128 rejected)."
+    },
+    {
+      "file": "scalar_long_double.cpp",
+      "title": "unsupported scalar type: long double",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.1 (only widths and encodings supported by the pinned Clang/IVM combination)",
+        "docs/evidence/phase-0/scalar-mapping.md §2 (long double rejected)"
+      ],
+      "focus": "LOOM-SCALAR-001",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-SCALAR-001",
+          "primary": {
+            "line": 10,
+            "column": 3
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "long double has no corresponding construct at the pinned IVM (scalar-mapping §2)."
+    },
+    {
+      "file": "effect_token_multiple_uses.cpp",
+      "title": "multiple uses of an effect token",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §4.2.5 (a multiple use of a linear-only value is a compile-time error, never an implicit delta)",
+        "00_LANGUAGE_SPEC.md §6.3 (explicit linear effect token)",
+        "include/inet/intrinsics.hpp (IoToken ownership contract)"
+      ],
+      "focus": "LOOM-OWN-001",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-OWN-001",
+          "primary": {
+            "line": 18,
+            "column": 19
+          },
+          "secondary": [
+            {
+              "line": 17,
+              "column": 19
+            }
+          ]
+        }
+      ],
+      "notes": "GROUND TRUTH (orchestrator decision, fix attempt 2, 2026-12-25): Lane B's ownership emitter assigns this scenario LOOM-OWN-001, not the originally reserved LOOM-OWN-002. Independently re-confirmed by running Lane B's current binary (artifacts/phase-1/T-202/build/loom-t202, built 19:28) on this file: emits [LOOM-OWN-001] error at 18:19 (second owning use) + note at 17:19 (first consuming use), exit 1 — identical to Lane B's runs/effect-token-confirmation.log (19:44); raw copy in artifacts/phase-1/T-204/laneB-ground-truth-fix2.log. LOOM-OWN-002 is now reserved/unassigned (see README.md). Primary at the offending (second) use, secondary at the first, matching the ownership location convention (README.md). Both uses are terminal (io_finish returns void) so no dangling token temporary overlaps the focus. Native C++ parses this (moving from a moved-from empty class is valid), so the Loom diagnostic is required: acceptable_native_rejection=false."
+    },
+    {
+      "file": "effect_token_zero_use.cpp",
+      "title": "zero-use non-erasable value (discarded effect-token temporary)",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §4.2.6 (a zero-use value whose type is not erasable MUST be rejected; never connected to ε)",
+        "include/inet/intrinsics.hpp (IoToken is non-erasable)"
+      ],
+      "focus": "LOOM-OWN-003",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-OWN-003",
+          "primary": {
+            "line": 25,
+            "column": 3
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "IMPLEMENTED 2026-12-25 (T-302, R2-4 narrow middle path): ownership lane scanner flags discarded expression-statement calls returning non-erasable linear-only types with LOOM-OWN-003 at the statement start. General CFG/dtor temporary tracking remains deferred to Phase 2 IR linearity."
+    },
+    {
+      "file": "effect_token_unconsumed.cpp",
+      "title": "unconsumed effect token at scope exit",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §4.2.6 (an effect token MUST be consumed by an approved intrinsic or returned under its contract; MUST NOT be connected to ε)",
+        "include/inet/intrinsics.hpp (io_finish is the approved program-end consumer)"
+      ],
+      "focus": "LOOM-OWN-003",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-OWN-003",
+          "primary": {
+            "line": 16,
+            "column": 10
+          },
+          "secondary": [
+            {
+              "line": 17,
+              "column": 3
+            }
+          ]
+        }
+      ],
+      "notes": "GROUND TRUTH (orchestrator decision, fix attempt 2, 2026-12-25): Lane B's ownership emitter assigns this scenario LOOM-OWN-003 with the PRIMARY pinned at the scope exit (the function opening brace, 16:10) and a secondary note at the declaration (17:3) - not the originally reserved LOOM-OWN-004 @17:3. Independently re-confirmed by running Lane B's current binary (artifacts/phase-1/T-202/build/loom-t202) on this file: emits [LOOM-OWN-003] error at 16:10 ('non-erasable value reaches scope exit on some path with zero remaining owning uses') + note at 17:3 ('value declared here'), exit 1 — identical to Lane B's runs/effect-token-confirmation.log (19:44); raw copy in artifacts/phase-1/T-204/laneB-ground-truth-fix2.log. LOOM-OWN-004 is now reserved/unassigned (see README.md). The token is used (moved and reinitialized) but the final chain value is never consumed by an approved intrinsic. Native C++ parses this, so the Loom diagnostic is required."
+    },
+    {
+      "file": "effect_token_in_aggregate.cpp",
+      "title": "effect token stored in a general aggregate",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.1 (effect tokens are linear-only and cannot be stored in general aggregates)",
+        "00_LANGUAGE_SPEC.md §2.1 (user code remains checked)"
+      ],
+      "focus": "LOOM-EFF-001",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-EFF-001",
+          "primary": {
+            "line": 16,
+            "column": 3
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "The field declaration itself is the user source location of the violation; no construction of Holder is needed. Native C++ parses the member declaration, so the Loom diagnostic is required. Array/variant storage forms follow the same rule once the catalog pins their locations."
+    },
+    {
+      "file": "effect_token_outside_contract.cpp",
+      "title": "effect token consumed outside the approved intrinsic contract",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §4.2.6 (consumed by an approved intrinsic or returned under its contract)",
+        "00_LANGUAGE_SPEC.md §6.3 (I/O only through approved intrinsics)",
+        "include/inet/intrinsics.hpp (ownership and ordering contract)"
+      ],
+      "focus": "LOOM-EFF-002",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-EFF-002",
+          "primary": {
+            "line": 20,
+            "column": 3
+          },
+          "secondary": [
+            {
+              "line": 16,
+              "column": 20
+            }
+          ]
+        }
+      ],
+      "notes": "Conservative reading: whether user functions may pass/return effect tokens at all is a catalog decision (PENDING.md); this test asserts the unambiguous case - the token is dropped inside a non-approved consumer. Additional diagnostics inside consume_token (unconsumed parameter) are permitted under minimum-set semantics. Positive corpus deliberately never passes tokens to user functions (io_guarded_arms.cpp keeps chains intra-function). Native C++ parses the call, so the Loom diagnostic is required."
+    },
+    {
+      "file": "effect_token_bypass.cpp",
+      "title": "observable side effect bypassing the effect-token contract",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §6.3 (observable I/O only through approved intrinsics with an explicit linear effect token)",
+        "include/inet/intrinsics.hpp (inet::detail is header-internal, not in the public inventory)"
+      ],
+      "focus": "LOOM-EFF-003",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [
+        "LOOM-STD-001"
+      ],
+      "diagnostics": [
+        {
+          "code": "LOOM-EFF-003",
+          "primary": {
+            "line": 18,
+            "column": 3
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "LOOM-STD-001 (non-allowlisted symbol) is an acceptable alternative code; the catalog should assign a dedicated code for non-allowlisted Loom public-header (inet::detail) symbols. Native C++ parses the call (the helper is an inline function in the delivered header), so the Loom diagnostic is required."
+    },
+    {
+      "file": "user_new_delete.cpp",
+      "title": "user new/delete expressions",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §3.2 (raw pointers; approved construction only)",
+        "00_LANGUAGE_SPEC.md §6.6 (allocation lowers to net structure)"
+      ],
+      "focus": "LOOM-TYPE-016",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-TYPE-001",
+          "primary": {
+            "line": 10,
+            "column": 3
+          },
+          "secondary": []
+        },
+        {
+          "code": "LOOM-TYPE-016",
+          "primary": {
+            "line": 10,
+            "column": 12
+          },
+          "secondary": []
+        },
+        {
+          "code": "LOOM-TYPE-017",
+          "primary": {
+            "line": 12,
+            "column": 3
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "Authored T-303 2026-12-25; locations executed-verified against the consolidated driver (subset lane)."
+    },
+    {
+      "file": "io_double_start.cpp",
+      "title": "double io_start (two independent effect-token chains)",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §6.3 (explicit linear effect token ordering)"
+      ],
+      "focus": "LOOM-EFF-005",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-EFF-005",
+          "primary": {
+            "line": 15,
+            "column": 21
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "IMPLEMENTED 2026-12-25 (closeout T-304): the effects lane enforces the single entry-token rule (spec §6.3) — a second inet::io_start() call in the SAME function body is diagnosed LOOM-EFF-005 (executed-verified @15:21, effects lane). The rule is per-function, not per-TU: distinct functions may each create their own entry token (corpus idiom, e.g. io_guarded_arms.cpp). Dynamic single-IO-root enforcement across function calls (entry-path/call-graph analysis) is explicitly deferred to Phase 2/3 verification. Supersedes the T-303 provisional-skip (no lane detected double-start)."
+    },
+    {
+      "file": "opaque_user_inet_root.cpp",
+      "title": "user file declaring an allowlisted inet:: root inside namespace inet gains no opacity (rule-3c residual closed)",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §2.1 (user code remains checked; no blanket exemption)",
+        "00_LANGUAGE_SPEC.md §7.2 (opaque trust gated on the canonical include/inet/ path AND symbol identity)"
+      ],
+      "focus": "LOOM-STD-012",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-STD-012",
+          "primary": {
+            "line": 20,
+            "column": 1
+          },
+          "secondary": []
+        },
+        {
+          "code": "LOOM-TYPE-001",
+          "primary": {
+            "line": 28,
+            "column": 3
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "Authored 2026-12-25 (closeout T-304) as regression coverage for Watchdog phase-1 finding 3. Under the former symbol-keyed file learning (opaque lane rule 3c) plus the subset lane's namespace-membership pruning, the allowlisted-root redeclaration at 20:1 learned this USER file as opaque and the banned raw pointer at 28:3 was silently skipped by every lane (zero diagnostics — checker bypass). Executed-verified after the T-304 fix: opaque lane emits LOOM-STD-012 @20:1 (allowlisted-root redeclaration) and @26:1 (enclosing function, extra); subset lane emits LOOM-TYPE-001 @28:3 (raw pointer type) and @28:12 (address-of, extra). Required minimum pins the namespace violation AND the banned feature."
+    },
+    {
+      "file": "io_start_in_loop.cpp",
+      "title": "io_start() inside a loop body (fresh entry token per iteration)",
+      "spec": [
+        "00_LANGUAGE_SPEC.md §6.3 (explicit linear effect token ordering; single entry-token rule)"
+      ],
+      "focus": "LOOM-EFF-005",
+      "status": "proposed",
+      "acceptable_native_rejection": false,
+      "alternative_codes": [],
+      "diagnostics": [
+        {
+          "code": "LOOM-EFF-005",
+          "primary": {
+            "line": 17,
+            "column": 23
+          },
+          "secondary": []
+        }
+      ],
+      "notes": "Authored 2026-12-25 (closeout T-304); executed-verified: effects lane emits LOOM-EFF-005 @17:23 (loop-body message). An io_start() call inside any loop body (for/while/do/range-for) creates a fresh entry token on every iteration — unbounded independent effect chains."
+    }
+  ]
+}
