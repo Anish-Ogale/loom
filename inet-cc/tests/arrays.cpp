@@ -69,7 +69,7 @@ uint64_t wide(uint64_t x) { uint64_t a[3] = {x, ~x, x * 0x9e3779b97f4a7c15ull}; 
 int bigSparse(int i) { static_assert(sizeof(int) == 4); int a[1000000] = {}; a[i] = 3; a[999999 - i] += 4; return a[i] + a[0]; }
 int breakOut(int n) { int a[5] = {4, 8, 15, 16, 23}; int i; for (i = 0; i < 5; i++) { if (a[i] == n) break; a[i] = 0; } return i * 100 + a[0] + a[4]; }
 
-// These need --inline: the object or array is passed by address.
+// The object or array is passed by address.
 class Stack {
   int data[16];
   int n = 0;

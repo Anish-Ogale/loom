@@ -1,0 +1,53 @@
+// <algorithm> for inetcc: the standard one, plus versions for plain pointers
+// (which vector iterators are) of functions whose standard versions call
+// precompiled code or compare raw memory. Overload resolution prefers these.
+#pragma once
+#include_next <algorithm>
+#include <vector>
+
+_LIBCPP_BEGIN_NAMESPACE_STD
+
+// Merge sort: it halves the range, which also suits trees.
+template <class T, class C> __attribute__((__noinline__)) void __inet_sort(T *a, size_t n, C less) {
+  if (n < 2) return;
+  size_t mid = n / 2, i = 0, j = mid;
+  std::__inet_sort(a, mid, less);
+  std::__inet_sort(a + mid, n - mid, less);
+  vector<T> out;
+  while (i < mid || j < n)
+    if (j == n || (i < mid && !less(a[j], a[i]))) out.push_back(static_cast<T &&>(a[i++]));
+    else out.push_back(static_cast<T &&>(a[j++]));
+  for (i = 0; i < n; i++) a[i] = static_cast<T &&>(out[i]);
+}
+#define _INET inline __attribute__((__always_inline__))
+template <class T, class C> _INET void sort(T *a, T *b, C less) { std::__inet_sort(a, size_t(b - a), less); }
+template <class T> _INET void sort(T *a, T *b) { std::__inet_sort(a, size_t(b - a), [](const T &x, const T &y) { return x < y; }); }
+template <class T, class C> _INET void stable_sort(T *a, T *b, C less) { std::__inet_sort(a, size_t(b - a), less); }
+template <class T> _INET void stable_sort(T *a, T *b) { std::sort(a, b); }
+
+template <class T, class U> _INET T *find(T *a, T *b, const U &x) {
+  while (a != b && !(*a == x)) ++a;
+  return a;
+}
+template <class T, class U> _INET ptrdiff_t count(T *a, T *b, const U &x) {
+  ptrdiff_t n = 0;
+  for (; a != b; ++a) n += *a == x;
+  return n;
+}
+template <class T> _INET T *max_element(T *a, T *b) {
+  T *best = a;
+  for (; a != b; ++a)
+    if (*best < *a) best = a;
+  return best;
+}
+template <class T> _INET T *min_element(T *a, T *b) {
+  T *best = a;
+  for (; a != b; ++a)
+    if (*a < *best) best = a;
+  return best;
+}
+template <class T, class U> _INET void fill(T *a, T *b, const U &x) {
+  for (; a != b; ++a) *a = x;
+}
+#undef _INET
+_LIBCPP_END_NAMESPACE_STD

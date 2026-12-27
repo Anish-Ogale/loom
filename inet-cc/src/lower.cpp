@@ -58,53 +58,52 @@ struct Lower {
     bad = true;
   }
 
-  llvm::SetVector<Operation *> check(L::LLVMFuncOp f) {
-    llvm::SetVector<Operation *> todo;
-    todo.insert(f);
-    for (size_t i = 0; i < todo.size(); i++) {
-      auto fn = cast<L::LLVMFuncOp>(todo[i]);
-      if (fn.isExternal()) {
-        reject(fn, "function '" + sourceName(fn.getName()) + "' has no body here, so it cannot be compiled");
-        continue;
-      }
-      if (fn.isVarArg()) reject(fn, "variadic functions are not supported");
-      if (llvm::all_of(fn.getArgumentTypes(), okType))
-        checkMemory(module, fn, [&](Operation *op, const Twine &why) { reject(op, why); });
-      fn.walk([&](Operation *op) {
-        if (op == fn.getOperation()) return;
-        checkOp(op, todo);
-      });
-      for (BlockArgument a : fn.getArguments())
-        if (!okType(a.getType()))
-          reject(fn, "function '" + sourceName(fn.getName()) + "' has a parameter that is not an integer of up to 64 bits, which is not supported"
-                     " (--inline may remove calls that pass arrays, objects or references)");
-    }
+  void check(L::LLVMFuncOp entry) {
+    for (BlockArgument a : entry.getArguments())
+      if (!okType(a.getType()))
+        reject(entry, "function '" + sourceName(entry.getName()) + "' has a parameter that is not a number of up to 64 "
+                      "bits; a function you run from the command line cannot take anything else");
     if (bad) fatal("the program uses C++ outside the supported subset");
-    return todo;
+    auto checkFn = [&](L::LLVMFuncOp fn) {
+      if (fn.isVarArg()) reject(fn, "variadic functions are not supported");
+      fn.walk([&](Operation *op) {
+        if (op != fn.getOperation()) checkOp(op);
+      });
+    };
+    lowerMemory(module, entry, checkFn, [&](Operation *op, const Twine &why) { reject(op, why); }, bad);
+    if (bad) fatal("the program uses C++ outside the supported subset");
   }
 
-  void checkOp(Operation *op, llvm::SetVector<Operation *> &todo) {
-    if (isa<L::LoadOp, L::StoreOp, L::AllocaOp, L::GEPOp, L::AddressOfOp, L::MemcpyOp, L::MemsetOp,
-            L::LifetimeStartOp, L::LifetimeEndOp>(op))
-      return; // checkMemory() looks at these
+  void checkOp(Operation *op) {
+    if (op->getName().getStringRef() == "inet.op") return; // made by floatsToBits()
+    if (isa<L::LoadOp, L::StoreOp, L::AllocaOp, L::GEPOp, L::AddressOfOp, L::MemcpyOp, L::MemmoveOp, L::MemsetOp,
+            L::LifetimeStartOp, L::LifetimeEndOp, L::PtrToIntOp>(op))
+      return; // lowerMemory() looks at these
+    if (isa<L::StackSaveOp, L::StackRestoreOp>(op))
+      return reject(op, "arrays whose size is only known at run time are not supported; use std::vector");
     if (auto call = dyn_cast<L::CallOp>(op)) {
       if (!call.getCallee()) return reject(op, "calls through function pointers are not supported");
       auto callee = module.lookupSymbol<L::LLVMFuncOp>(*call.getCallee());
       if (!callee) return reject(op, "unknown callee");
-      todo.insert(callee);
+      if (isBuiltin(callee.getName())) return;
+      if (callee.isExternal())
+        return reject(op, "function '" + sourceName(callee.getName()) + "' has no body here, so it cannot be compiled");
     } else if (!isa<L::AddOp, L::SubOp, L::MulOp, L::SDivOp, L::UDivOp, L::SRemOp, L::URemOp, L::AndOp, L::OrOp,
                     L::XOrOp, L::ShlOp, L::LShrOp, L::AShrOp, L::ICmpOp, L::SExtOp, L::ZExtOp, L::TruncOp,
                     L::FreezeOp, L::SelectOp, L::ConstantOp, L::ZeroOp, L::UndefOp, L::PoisonOp, L::SMaxOp,
                     L::SMinOp, L::UMaxOp, L::UMinOp, L::AbsOp, L::BrOp, L::CondBrOp, L::SwitchOp, L::ReturnOp,
-                    L::UnreachableOp>(op)) {
+                    L::UnreachableOp, L::Trap, L::NoAliasScopeDeclOp>(op)) {
       return reject(op, "operation '" + op->getName().getStringRef() + "' is not supported");
     }
-    // Pointers are left to checkMemory() too.
+    // Pointers are left to lowerMemory() too.
     auto tys = [&](auto range) {
       return llvm::all_of(range, [](Type t) { return okType(t) || isa<L::LLVMPointerType>(t); });
     };
+    auto grouped = [](Type t) { return isa<L::LLVMStructType, L::LLVMArrayType>(t); };
+    if (llvm::any_of(op->getOperandTypes(), grouped) || llvm::any_of(op->getResultTypes(), grouped))
+      return reject(op, "passing or returning a small struct by value is not supported here; use a reference");
     if (!tys(op->getOperandTypes()) || !tys(op->getResultTypes()))
-      reject(op, "only integers of up to 64 bits are supported here");
+      reject(op, "only integers of up to 64 bits, float and double are supported here");
   }
 
   // ---- pass 2: close the blocks ----
@@ -279,15 +278,36 @@ struct Lower {
     // A block reached only by one plain jump continues in the same net.
     for (Block *cur = w.block, *next = nullptr; cur; cur = std::exchange(next, nullptr))
     for (Operation &op : *cur) {
+      if (isa<L::Trap>(op)) { // nothing after it may run
+        d.term.kind = Term::Trap;
+        break;
+      }
       if (op.getName().getDialectNamespace() == "inet") {
         StringRef what = op.getName().stripDialect();
-        Instr i{.kind = what == "new" ? Instr::New : what == "read" ? Instr::Read : Instr::Write, .in = {}, .out = {}};
-        i.size = op.getAttrOfType<IntegerAttr>("size").getInt();
+        if (what == "op") {
+          auto attr = [&](StringRef name) { return op.getAttrOfType<IntegerAttr>(name).getInt(); };
+          env[op.getResult(0)] = emit(Opc(attr("op")), attr("width"), use(op.getOperand(0)),
+                                      op.getNumOperands() == 2 ? use(op.getOperand(1)) : Operand::cst(attr("right")));
+          continue;
+        }
+        if (what == "index") {
+          env[op.getResult(0)] = emit(Opc::Index, 64, use(op.getOperand(0)), use(op.getOperand(1)));
+          continue;
+        }
+        Instr i{.kind = what == "new" ? Instr::New : what == "read" ? Instr::Read : what == "write" ? Instr::Write
+                        : what == "copy" ? Instr::Dup : Instr::Call, .in = {}, .out = {}};
+        if (auto n = op.getAttrOfType<IntegerAttr>("size")) // an untouched tree grows to any size
+          i.size = n.getInt() < (1 << 28) || op.getAttr("fill") ? n.getInt() : i.kind == Instr::New ? 1 : 0;
+        if (auto n = op.getAttrOfType<IntegerAttr>("levels")) i.levels = n.getInt();
+        i.move = op.hasAttr("move");
+        if (auto f = op.getAttrOfType<FlatSymbolRefAttr>("callee")) i.callee = defOfFn(module.lookupSymbol<L::LLVMFuncOp>(f.getValue()));
         if (auto f = op.getAttrOfType<IntegerAttr>("fill")) i.fill = f.getInt() ? Ones : Zeros;
         if (auto vs = op.getAttrOfType<DenseI64ArrayAttr>("values"))
           for (int64_t v : vs.asArrayRef()) i.in.push_back(Operand::cst(v));
         for (Value v : op.getOperands()) i.in.push_back(use(v));
         for (Value r : op.getResults()) i.out.push_back(def(r));
+        if (i.kind == Instr::Call) pad(i.in);
+        if (i.out.empty()) i.out.push_back(d.nextId++); // a void call returns a dummy number
         d.body.push_back(std::move(i));
         continue;
       }
@@ -295,7 +315,8 @@ struct Lower {
         env[op.getResult(0)] = emit(o, widthOf(op.getOperand(0)), use(op.getOperand(0)), use(op.getOperand(1)));
       };
       llvm::TypeSwitch<Operation *>(&op)
-          .Case<L::ConstantOp, L::ZeroOp, L::UndefOp, L::PoisonOp, L::SExtOp, L::FreezeOp, L::AddressOfOp>([](auto) {})
+          .Case<L::ConstantOp, L::ZeroOp, L::UndefOp, L::PoisonOp, L::SExtOp, L::FreezeOp,
+                L::NoAliasScopeDeclOp>([](auto) {})
           .Case([&](L::AddOp) { bin(Opc::Add); })
           .Case([&](L::SubOp) { bin(Opc::Sub); })
           .Case([&](L::MulOp) { bin(Opc::Mul); })
@@ -344,18 +365,10 @@ struct Lower {
                               .in = {use(s.getCondition()), use(s.getTrueValue()), use(s.getFalseValue())},
                               .out = {def(s.getRes())}});
           })
-          .Case([&](L::CallOp c) {
-            Instr i{.kind = Instr::Call, .in = {}, .out = {}};
-            i.callee = defOfFn(module.lookupSymbol<L::LLVMFuncOp>(*c.getCallee()));
-            for (Value v : c.getArgOperands()) i.in.push_back(use(v));
-            pad(i.in);
-            // A void call still returns a dummy number, which linearize() erases.
-            i.out.push_back(c->getNumResults() ? def(c->getResult(0)) : d.nextId++);
-            d.body.push_back(std::move(i));
-          })
           .Case([&](L::ReturnOp r) {
             d.term.kind = Term::Return;
-            d.term.v = r.getNumOperands() ? use(r.getOperand(0)) : Operand::cst(0);
+            for (Value v : r->getOperands()) d.term.args.push_back(use(v));
+            pad(d.term.args);
           })
           .Case([&](L::UnreachableOp) { d.term.kind = Term::Trap; })
           .Case([&](L::BrOp b) { 
@@ -380,6 +393,7 @@ struct Lower {
     for (auto f : module.getOps<L::LLVMFuncOp>()) {
       if (f.isExternal()) continue;
       if (f.getName() == name) return f;
+      if (llvm::demangle(f.getName().str()).find(")::") != std::string::npos) continue; // a lambda or local class inside
       if (sourceName(f.getName()) == name) hits.push_back(f);
       known += " " + sourceName(f.getName());
     }
@@ -392,6 +406,10 @@ struct Lower {
     L::LLVMFuncOp f = findEntry(name);
     prog.entry = defOfFn(f);
     for (BlockArgument a : f.getArguments()) prog.argWidths.push_back(widthOf(a));
+    prog.argFloats.resize(prog.argWidths.size());
+    if (auto k = f->getAttrOfType<DenseBoolArrayAttr>("inet.float_args"))
+      prog.argFloats.assign(k.asArrayRef().begin(), k.asArrayRef().end());
+    prog.retFloat = f->hasAttr("inet.float_result");
     if (auto t = dyn_cast<IntegerType>(f.getFunctionType().getReturnType())) prog.retWidth = t.getWidth();
     while (!work.empty()) {
       Work w = std::move(work.back());
@@ -407,7 +425,7 @@ struct Lower {
 void prepareModule(ModuleOp module, const std::string &entry) {
   Lower l;
   l.module = module;
-  for (Operation *f : l.check(l.findEntry(entry))) memoryToTrees(module, cast<L::LLVMFuncOp>(f));
+  l.check(l.findEntry(entry));
 }
 
 Program lowerModule(ModuleOp module, const std::string &entry) {

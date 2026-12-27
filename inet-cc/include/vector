@@ -1,0 +1,82 @@
+// std::vector for inetcc: a size and a tree that grows as elements are written.
+// Found before the standard header, whose raw pointers the compiler cannot follow.
+#pragma once
+#include <__config>
+#include <__fwd/pair.h>
+#include <__fwd/string.h>
+#include <__fwd/vector.h>
+#include <cstddef>
+#include <initializer_list>
+#include <iterator>
+#include <type_traits>
+
+extern "C" {
+std::size_t __inet_index(std::size_t i, std::size_t n) noexcept;  // i, after checking i < n
+void __inet_copy(void *to, const void *from) noexcept;            // copies a whole tree
+void __inet_move(void *to, void *from) noexcept;                  // moves it, for free
+}
+
+_LIBCPP_BEGIN_NAMESPACE_STD
+
+#define _INET inline __attribute__((__always_inline__))
+
+// The standard one keeps its pointer in memory between calls.
+template <class T> struct __inet_reverse {
+  using iterator_category = random_access_iterator_tag;
+  using value_type = remove_const_t<T>;
+  using difference_type = ptrdiff_t;
+  using pointer = T *;
+  using reference = T &;
+  T *p;
+  _INET explicit __inet_reverse(T *q) : p(q) {}
+  _INET __inet_reverse(const __inet_reverse &o) : p(o.p) {}
+  _INET __inet_reverse &operator=(const __inet_reverse &o) { p = o.p; return *this; }
+  _INET T *base() const { return p; }
+  _INET T &operator*() const { return p[-1]; }
+  _INET T *operator->() const { return p - 1; }
+  _INET T &operator[](ptrdiff_t k) const { return p[-1 - k]; }
+  _INET __inet_reverse &operator++() { --p; return *this; }
+  _INET __inet_reverse &operator--() { ++p; return *this; }
+  _INET __inet_reverse operator++(int) { return __inet_reverse(p--); }
+  _INET __inet_reverse operator--(int) { return __inet_reverse(p++); }
+  _INET __inet_reverse operator+(ptrdiff_t k) const { return __inet_reverse(p - k); }
+  _INET __inet_reverse operator-(ptrdiff_t k) const { return __inet_reverse(p + k); }
+  _INET ptrdiff_t operator-(const __inet_reverse &o) const { return o.p - p; }
+  _INET bool operator==(const __inet_reverse &o) const { return p == o.p; }
+  _INET bool operator!=(const __inet_reverse &o) const { return p != o.p; }
+};
+
+// Is copying it the same as copying all the numbers in it?
+template <class T> struct __inet_plain : is_trivially_copyable<T> {};
+template <class T, class A> struct __inet_plain<vector<T, A>> : __inet_plain<T> {};
+template <class T, class R, class A> struct __inet_plain<basic_string<T, R, A>> : true_type {};
+template <class T, class U> struct __inet_plain<pair<T, U>> : bool_constant<__inet_plain<T>::value && __inet_plain<U>::value> {};
+
+template <class T, class A> class vector {
+#include "__inet_vector_body.h"
+};
+
+// The standard library declares this one separately. Here it is an ordinary vector.
+template <class A> class vector<bool, A> {
+  using T = bool;
+#include "__inet_vector_body.h"
+};
+
+template <class T, class A> _INET bool operator==(const vector<T, A> &a, const vector<T, A> &b) {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); i++)
+    if (!(a[i] == b[i])) return false;
+  return true;
+}
+template <class T, class A> _INET bool operator!=(const vector<T, A> &a, const vector<T, A> &b) { return !(a == b); }
+template <class T, class A> _INET bool operator<(const vector<T, A> &a, const vector<T, A> &b) {
+  for (size_t i = 0; i < a.size() && i < b.size(); i++) {
+    if (a[i] < b[i]) return true;
+    if (b[i] < a[i]) return false;
+  }
+  return a.size() < b.size();
+}
+template <class T, class A> _INET void swap(vector<T, A> &a, vector<T, A> &b) { a.swap(b); }
+
+#undef _INET
+_LIBCPP_END_NAMESPACE_STD

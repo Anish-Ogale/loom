@@ -1,83 +1,320 @@
 #include "net.h"
+#include "rules.h"
+#include <algorithm>
 #include <iostream>
 #include <map>
-#include <optional>
 
-static bool fitsInline(int64_t v) { return v >= -(1ll << 59) && v < (1ll << 59); }
-static Port inlineNum(int64_t v) { return {(uint64_t)v << 4 | NUM}; }
-
-// ---- pass 5: linear IR -> net templates ----
+// ---- pass 5: linear IR -> block code ----
 namespace {
 struct Builder {
+  const Program &p;
   Book &book;
-  Net &net;
-  std::map<int, Port> open; // values whose first end is known
+  std::map<int64_t, int32_t> known; // constants seen so far
+  std::vector<bool> placed;         // blocks whose parameters have registers
+  std::vector<int> work;            // of those, the ones still to be built
+  int32_t scratch = 0, first = 0;   // `first` and up are free for values
 
-  Port aux(uint32_t n, int s) { return Port::make(AUX, 2 * n + s); }
-  uint32_t node() {
-    net.nodes.push_back({});
-    return net.nodes.size() - 1;
+  int32_t constant(int64_t v) {
+    auto [it, fresh] = known.try_emplace(v, -1 - (int32_t)book.consts.size());
+    if (fresh) book.consts.push_back(v);
+    return it->second;
   }
-  void link(Port a, Port b) {
-    if (a.tag() != AUX && b.tag() != AUX) return net.redexes.push_back({a, b});
-    if (a.tag() == AUX) net.nodes[a.idx() / 2][a.idx() % 2] = b;
-    if (b.tag() == AUX) net.nodes[b.idx() / 2][b.idx() % 2] = a;
+  Code &emit(Code c) {
+    book.code.push_back(c);
+    return book.code.back();
   }
-  Port num(int64_t v) {
-    if (fitsInline(v)) return inlineNum(v);
-    book.consts.push_back(v);
-    return Port::make(BOX, book.consts.size() - 1);
+  void drop(const std::vector<int32_t> &regs) {
+    int32_t none = constant(0);
+    auto at = [&](size_t i) { return i < regs.size() ? regs[i] : none; };
+    for (size_t i = 0; i < regs.size(); i += 3) emit({.act = (uint8_t)Act::Drop, .a = at(i), .b = at(i + 1), .c = at(i + 2)});
   }
-  // Attach one end of a value; the second call for the same value joins the wire.
-  void end(int id, Port p) {
-    auto it = open.find(id);
-    if (it == open.end()) {
-      open[id] = p;
+
+  // Give the parameters of a block their registers. Where possible they are the ones
+  // that hold the arguments already, so that the first way into the block moves nothing.
+  void place(int b, const std::vector<int32_t> &args, uint32_t rets) {
+    Block &to = book.blocks[b];
+    if (placed[b]) {
+      if (to.rets != rets) fatal("internal: @" + to.name + " is used with different numbers of results");
       return;
     }
-    Port q = it->second;
-    open.erase(it);
-    link(q, p);
+    placed[b] = true;
+    work.push_back(b);
+    to.rets = rets;
+    std::vector<int32_t> &params = to.params;
+    auto taken = [&](int32_t r) { return std::find(params.begin(), params.end(), r) != params.end(); };
+    for (int32_t r : args) params.push_back(r < 0 || taken(r) ? -1 : r);
+    int32_t next = first;
+    for (int32_t &r : params)
+      if (r < 0) {
+        while (taken(next)) next++;
+        r = next;
+      }
+    for (int32_t r : params) book.registers = std::max<uint32_t>(book.registers, r + 1);
   }
-  void end(const Operand &o, Port p) {
-    if (o.isConst) link(num(o.v), p);
-    else end((int)o.v, p);
-  }
-  // PAIR(x1, PAIR(x2, ... last)); returns the principal port and the last slot.
-  template <class V> std::pair<Port, Port> tuple(const std::vector<V> &xs) {
-    Port first, last;
-    for (size_t i = 0; i < xs.size(); i++) {
-      uint32_t n = node();
-      Port p = Port::make(PAIR, n);
-      if (i) link(last, p);
-      else first = p;
-      end(xs[i], aux(n, 0));
-      last = aux(n, 1);
+
+  // Move all arguments at once to the parameters of block `b` and continue there.
+  // `rets` hold the wires for its results, if they are not those of this block.
+  void go(int b, std::vector<int32_t> args, const std::vector<int32_t> &rets = {}) {
+    std::vector<int32_t> params = book.blocks[b].params;
+    for (size_t i = 0; i < rets.size(); i++) params.push_back(i), args.push_back(rets[i]);
+    std::vector<std::pair<int32_t, int32_t>> todo, order; // to, from
+    for (size_t i = 0; i < args.size(); i++)
+      if (params[i] != args[i]) todo.push_back({params[i], args[i]});
+    while (!todo.empty()) {
+      auto free = std::find_if(todo.begin(), todo.end(), [&](auto &m) { // nobody needs what it overwrites
+        return std::none_of(todo.begin(), todo.end(), [&](auto &o) { return o.second == m.first; });
+      });
+      if (free != todo.end()) {
+        order.push_back(*free);
+        todo.erase(free);
+        continue;
+      }
+      int32_t from = todo[0].second; // a cycle
+      order.push_back({scratch, from});
+      for (auto &m : todo)
+        if (m.second == from) m.second = scratch;
     }
-    return {first, last};
+    for (size_t i = 0; i < order.size(); i++) {
+      auto [to, from] = order[i];
+      bool again = false; // is it read once more before it gets a new value?
+      for (size_t j = i + 1; j < order.size() && !again && order[j - 1].first != from; j++) again = order[j].second == from;
+      for (size_t j = 0; j < args.size(); j++) again |= args[j] == from && params[j] == from; // it also stays
+      emit({.act = (uint8_t)Act::Move, .keep = again, .a = from, .c = to});
+    }
+    emit({.act = (uint8_t)Act::Goto, .width = !rets.empty(), .x = (uint32_t)b});
   }
-  // Elements at, at+step, ... as a tree; the same split that GET and SET follow.
-  Port literal(const std::vector<Operand> &xs, size_t at, size_t step) {
-    if (at + step >= xs.size()) return num(xs[at].v);
-    uint32_t n = node();
-    link(aux(n, 0), literal(xs, at, 2 * step));
-    link(aux(n, 1), literal(xs, at + step, 2 * step));
-    return Port::make(TREE, n);
-  }
-  // Start a GET or SET at the root of the tree, once the index is known.
-  void access(Tag t, uint32_t n, const Operand &tree, const Operand &index, uint32_t size) {
-    if (index.isConst && index.v >= 0 && index.v < size) return end(tree, Port::make(t, n, index.v));
-    uint32_t m = node();
-    end(tree, aux(m, 0));
-    link(aux(m, 1), Port::make(t, n));
-    end(index, Port::make(AT, m, size));
-  }
-  // The switch keeps the argument tuple in slot 0 and faces the condition.
-  Port switchNode(Table t, Port args) {
-    uint32_t n = node();
-    book.tables.push_back(std::move(t));
-    link(aux(n, 0), args);
-    return Port::make(SWI, n, book.tables.size() - 1);
+
+  void build(int k) {
+    const Def &d = p.defs[k];
+    book.blocks[k].start = book.code.size();
+    if (d.term.kind == Term::Trap) { // nothing before it can be seen
+      emit({.act = (uint8_t)Act::Trap, .x = (uint32_t)k});
+      return;
+    }
+    uint32_t rets = book.blocks[k].rets, ops = 0, dups = 0, erases = 0, switches = d.term.kind == Term::Switch;
+
+    // Copies of a number stay in one register, which is just read several times.
+    std::vector<int> same(d.nextId), uses(d.nextId);
+    for (int v = 0; v < d.nextId; v++) same[v] = v;
+    auto scalarDup = [&](const Instr &i) { return i.kind == Instr::Dup && !i.in[0].isConst && !d.trees.count(i.in[0].v); };
+    for (const Instr &i : d.body)
+      if (scalarDup(i)) dups++, same[i.out[0]] = same[i.out[1]] = same[i.in[0].v];
+    auto count = [&](const Operand &o) { if (!o.isConst) uses[same[o.v]]++; };
+    for (const Instr &i : d.body) {
+      if (i.kind == Instr::Erase) erases += !d.trees.count(i.in[0].v);
+      else if (!scalarDup(i))
+        for (auto &o : i.in) count(o);
+      ops += i.kind == Instr::Op;
+      switches += i.kind == Instr::Select;
+    }
+    if (d.term.kind == Term::Switch) count(d.term.v);
+    for (auto &o : d.term.args) count(o);
+
+    // Compute a value right where the next block wants it, if that is known.
+    std::map<int, int32_t> wish;
+    std::vector<int> targets;
+    if (d.term.kind == Term::Switch)
+      for (auto &c : d.term.cases) targets.push_back(c.second);
+    if (d.term.kind == Term::Switch || d.term.kind == Term::Jump) targets.push_back(d.term.target);
+    for (int t : targets)
+      if (placed[t]) {
+        for (size_t i = 0; i < d.term.args.size(); i++)
+          if (auto &o = d.term.args[i]; !o.isConst) wish.try_emplace(same[o.v], book.blocks[t].params[i]);
+        break;
+      }
+
+    std::vector<int32_t> reg(d.nextId, -1), unused;
+    std::vector<bool> busy;
+    auto isBusy = [&](int32_t r) { return r < (int32_t)busy.size() && busy[r]; };
+    auto take = [&](int v, int32_t r) {
+      if (r >= (int32_t)busy.size()) busy.resize(r + 1);
+      busy[r] = true;
+      book.registers = std::max<uint32_t>(book.registers, r + 1);
+      if (v < 0) return r; // not a value of the program
+      reg[v] = r;
+      if (!uses[v]) unused.push_back(r), busy[r] = false;
+      return r;
+    };
+    auto define = [&](int v) {
+      if (auto w = wish.find(v); w != wish.end() && !isBusy(w->second)) return take(v, w->second);
+      auto wanted = [&](int32_t r) { return std::any_of(wish.begin(), wish.end(), [&](auto &w) { return w.second == r; }); };
+      int32_t r = first;
+      while (isBusy(r) || wanted(r)) r++;
+      return take(v, r);
+    };
+    auto lowest = [&] {
+      int32_t r = first;
+      while (isBusy(r)) r++;
+      return r;
+    };
+    // The last call need not go through memory: this block continues with it when all else is done.
+    const Instr *last = nullptr;
+    std::vector<int32_t> lastRets;
+    if (d.term.kind == Term::Return)
+      for (const Instr &i : d.body)
+        if (i.kind == Instr::Call) last = &i;
+    std::vector<int32_t> ended; // registers free once the instruction has read its operands
+    struct Use {
+      int32_t reg;
+      bool again;
+      int32_t listed() const { return reg * 2 + again; }
+    };
+    auto use = [&](const Operand &o) -> Use {
+      if (o.isConst) return {constant(o.v), false};
+      int v = same[o.v];
+      bool again = --uses[v] > 0;
+      if (!again) ended.push_back(reg[v]);
+      return {reg[v], again};
+    };
+    auto finish = [&] { // the operands are read
+      for (int32_t r : ended) busy[r] = false;
+      ended.clear();
+    };
+    auto dropUnused = [&] {
+      drop(unused);
+      unused.clear();
+    };
+
+    for (size_t i = 0; i < d.params.size(); i++) take(d.params[i], book.blocks[k].params[i]);
+    dropUnused();
+    for (const Instr &i : d.body) {
+      if (i.kind == Instr::Erase || scalarDup(i)) continue;
+      Code c{.act = 0};
+      auto operands = [&](size_t n) {
+        int32_t *at[3] = {&c.a, &c.b, &c.c};
+        for (size_t j = 0; j < n; j++) {
+          Use u = use(i.in[j]);
+          *at[j] = u.reg;
+          c.keep |= u.again << j;
+        }
+      };
+      // Trees are changed in place, so an undefined one (a constant) first moves to a register.
+      auto ownTree = [&] {
+        if (c.a >= 0) return;
+        int32_t r = lowest();
+        emit({.act = (uint8_t)Act::Move, .a = c.a, .c = r});
+        c.a = r;
+      };
+      switch (i.kind) {
+      case Instr::Op:
+        operands(2);
+        finish();
+        c.act = (uint8_t)i.op, c.width = i.width, c.c = define(i.out[0]);
+        break;
+      case Instr::Select:
+        operands(3);
+        finish();
+        c.act = (uint8_t)Act::Select, c.x = define(i.out[0]);
+        break;
+      case Instr::Call: {
+        c.act = (uint8_t)Act::Call, c.a = i.callee, c.x = book.lists.size();
+        place(i.callee, std::vector<int32_t>(i.in.size(), -1), i.out.size());
+        if (&i == last) { // its arguments stay in their registers until the end of the block
+          for (int v : i.out) {
+            int32_t r = lowest();
+            take(v, r);
+            busy[r] = true;
+            lastRets.push_back(lowest());
+            take(-1, lastRets.back());
+            emit({.act = (uint8_t)Act::Wire, .a = r, .b = lastRets.back()});
+          }
+          for (int32_t r : unused) busy[r] = false;
+          dropUnused();
+          continue;
+        }
+        for (auto &o : i.in) book.lists.push_back(use(o).listed());
+        finish();
+        // All results are written together, so even unused ones need a register of their own.
+        std::vector<int32_t> outs;
+        for (int v : i.out) {
+          outs.push_back(define(v));
+          busy[outs.back()] = true;
+        }
+        for (int32_t r : unused) busy[r] = false;
+        book.lists.insert(book.lists.end(), outs.begin(), outs.end());
+        break;
+      }
+      case Instr::New:
+        if (i.in.empty()) c.act = (uint8_t)Act::Fresh, c.width = i.fill, c.x = i.size;
+        else {
+          c.act = (uint8_t)Act::Literal, c.x = book.literals.size();
+          book.literals.push_back({});
+          for (auto &o : i.in) book.literals.back().push_back(o.v);
+        }
+        c.c = define(i.out[0]);
+        break;
+      case Instr::Dup: // a tree: the original stays where it is
+        operands(1);
+        ownTree();
+        ended.clear();
+        take(i.out[0], c.a);
+        busy[c.a] = true;
+        c.act = (uint8_t)Act::Copy, c.c = define(i.out[1]);
+        if (!uses[i.out[0]]) busy[c.a] = false;
+        break;
+      case Instr::Read:
+      case Instr::Write: // changed in place, so the new version has the same register
+        operands(i.in.size());
+        ownTree();
+        std::erase(ended, c.a);
+        finish();
+        take(i.out[i.kind == Instr::Read], c.a);
+        busy[c.a] = true;
+        c.act = (uint8_t)(i.kind == Instr::Read ? Act::Read : Act::Write), c.x = i.size, c.width = i.levels | (i.move ? Moved : 0);
+        if (i.kind == Instr::Read) c.c = define(i.out[0]);
+        if (!uses[i.out[i.kind == Instr::Read]]) busy[c.a] = false;
+        break;
+      default: break;
+      }
+      emit(c);
+      dropUnused();
+    }
+
+    const Term &t = d.term;
+    if (t.kind == Term::Switch) {
+      Use on = use(t.v);
+      Table table{{}, (uint32_t)book.lists.size()};
+      std::vector<int32_t> args;
+      for (auto &o : t.args) {
+        Use u = use(o);
+        args.push_back(u.reg);
+        book.lists.push_back(u.listed());
+      }
+      bool two = t.cases.size() == 1 && t.cases[0].first == 0;
+      size_t at = book.code.size(), id = book.tables.size();
+      if (two && at > book.blocks[k].start)
+        if (Code &c = book.code.back(); c.c == on.reg && isComparison(c.act)) c.keep |= 128;
+      emit({.act = (uint8_t)(two ? Act::Branch : Act::Switch), .keep = on.again, .a = on.reg, .x = (uint32_t)id});
+      auto way = [&](int64_t label, int to) {
+        place(to, args, rets);
+        table.ways.push_back({label, (uint32_t)to, (int32_t)book.code.size()});
+        go(to, args);
+        if ((int32_t)book.code.size() == table.ways.back().code + 1) { // only the Goto
+          book.code.pop_back();
+          table.ways.back().code = -1 - to;
+        }
+      };
+      for (auto &c : t.cases) way(c.first, c.second);
+      way(0, t.target);
+      if (two) book.code[at].b = table.ways[0].code, book.code[at].c = table.ways[1].code;
+      book.tables.push_back(std::move(table));
+    } else if (t.kind == Term::Jump) {
+      std::vector<int32_t> args;
+      for (auto &o : t.args) args.push_back(use(o).reg);
+      place(t.target, args, rets);
+      go(t.target, args);
+    } else {
+      if (t.args.size() != rets) fatal("internal: @" + d.name + " returns a wrong number of results");
+      emit({.act = (uint8_t)(last ? Act::Give : Act::Return), .a = (int32_t)rets, .x = (uint32_t)book.lists.size()});
+      for (auto &o : t.args) book.lists.push_back(use(o).listed());
+      if (last) {
+        std::vector<int32_t> args;
+        for (auto &o : last->in) args.push_back(use(o).reg);
+        go(last->callee, args, lastRets);
+      }
+    }
+    Block &b = book.blocks[k];
+    b.ops = ops, b.dups = dups, b.erases = erases, b.switches = switches;
   }
 };
 } // namespace
@@ -85,421 +322,98 @@ struct Builder {
 Book buildNets(const Program &p) {
   Book book;
   book.entry = p.entry;
-  book.nets.resize(p.defs.size());
-  int pick[2] = {-1, -1}; // nets returning the first or second of two values, for select
-  auto pickNet = [&](int which) {
-    if (pick[which] >= 0) return pick[which];
-    Def d;
-    d.name = which ? "pick.2" : "pick.1";
-    d.params = {0, 1};
-    d.nextId = 2;
-    d.body.push_back({.kind = Instr::Erase, .in = {Operand::val(1 - which)}, .out = {}});
-    d.term.kind = Term::Return;
-    d.term.v = Operand::val(which);
-    Net n;
-    n.name = d.name;
-    Builder b{book, n, {}};
-    auto [root, ret] = b.tuple(d.params);
-    n.root = root;
-    b.end(d.body[0].in[0], Port::make(ERA));
-    b.end(d.term.v, ret);
-    book.nets.push_back(std::move(n));
-    return pick[which] = book.nets.size() - 1;
-  };
-
-  for (size_t k = 0; k < p.defs.size(); k++) {
-    const Def &d = p.defs[k];
-    Net net;
-    net.name = d.name;
-    Builder b{book, net, {}};
-    auto [root, ret] = b.tuple(d.params);
-    net.root = root;
-    for (const Instr &i : d.body) {
-      switch (i.kind) {
-      case Instr::Op: {
-        uint32_t n = b.node();
-        b.end(i.in[1], b.aux(n, 0));
-        b.end(i.out[0], b.aux(n, 1));
-        b.end(i.in[0], Port::make(OP2, n, (uint32_t)i.op << 7 | i.width));
-        break;
-      }
-      case Instr::Call: {
-        auto [args, res] = b.tuple(i.in);
-        b.end(i.out[0], res);
-        b.link(Port::make(REF, i.callee), args);
-        break;
-      }
-      case Instr::Select: {
-        auto [args, res] = b.tuple(std::vector<Operand>{i.in[1], i.in[2]});
-        b.end(i.out[0], res);
-        b.end(i.in[0], b.switchNode({{{0, pickNet(1)}}, pickNet(0)}, args));
-        break;
-      }
-      case Instr::Dup: {
-        uint32_t n = b.node();
-        b.end(i.out[0], b.aux(n, 0));
-        b.end(i.out[1], b.aux(n, 1));
-        b.end(i.in[0], Port::make(DUP, n));
-        break;
-      }
-      case Instr::New:
-        b.end(i.out[0], i.in.empty() ? Port::make(FRESH, i.size, i.fill) : b.literal(i.in, 0, 1));
-        break;
-      case Instr::Read: {
-        uint32_t n = b.node();
-        b.end(i.out[0], b.aux(n, 0));
-        b.end(i.out[1], b.aux(n, 1));
-        b.access(GET, n, i.in[0], i.in[1], i.size);
-        break;
-      }
-      case Instr::Write: {
-        uint32_t n = b.node();
-        b.end(i.in[2], b.aux(n, 0));
-        b.end(i.out[0], b.aux(n, 1));
-        b.access(SET, n, i.in[0], i.in[1], i.size);
-        break;
-      }
-      case Instr::Erase: b.end(i.in[0], Port::make(ERA)); break;
-      }
-    }
-    const Term &t = d.term;
-    switch (t.kind) {
-    case Term::Return: b.end(t.v, ret); break;
-    case Term::Trap: net.trap = true; break;
-    case Term::Jump: {
-      auto [args, last] = b.tuple(t.args);
-      b.link(last, ret);
-      b.link(Port::make(REF, t.target), args);
-      break;
-    }
-    case Term::Switch: {
-      auto [args, last] = b.tuple(t.args);
-      b.link(last, ret);
-      b.end(t.v, b.switchNode({t.cases, t.target}, args));
-      break;
-    }
-    }
-    if (!b.open.empty()) fatal("internal: @" + d.name + " has a wire with a loose end");
-    book.nets[k] = std::move(net);
+  book.maxRets = 1;
+  for (const Def &d : p.defs) {
+    book.blocks.push_back({.name = d.name, .params = {}});
+    for (const Instr &i : d.body)
+      if (i.kind == Instr::Call) book.maxRets = std::max<uint32_t>(book.maxRets, i.out.size());
+  }
+  Builder b{p, book, {}, std::vector<bool>(p.defs.size()), {}};
+  b.scratch = book.maxRets, b.first = b.scratch + 1;
+  book.registers = b.first;
+  b.place(p.entry, std::vector<int32_t>(p.defs[p.entry].params.size(), -1), 1);
+  while (!b.work.empty()) {
+    int k = b.work.back();
+    b.work.pop_back();
+    if (book.blocks[k].frame() > maxFrame) fatal("@" + book.blocks[k].name + " needs too many values at once");
+    b.build(k);
   }
   return book;
 }
 
 void print(const Book &b, std::ostream &os) {
-  for (const Net &n : b.nets) {
-    std::map<uint32_t, int> names;
-    auto wire = [&](uint32_t here, uint32_t there) {
-      auto it = names.try_emplace(std::min(here, there), names.size()).first;
-      return "w" + std::to_string(it->second);
-    };
-    auto show = [&](auto &self, Port p) -> std::string {
-      auto slot = [&](int s) {
-        uint32_t here = 2 * p.idx() + s;
-        Port q = n.nodes[p.idx()][s];
-        return q.tag() == AUX ? wire(here, q.idx()) : self(self, q);
-      };
-      switch (p.tag()) {
-      case NUM: return std::to_string(p.num());
-      case BOX: return std::to_string(b.consts[p.idx()]);
-      case REF: return "@" + b.nets[p.idx()].name;
-      case ERA: return "*";
-      case PAIR: return "(" + slot(0) + " " + slot(1) + ")";
-      case DUP: return "{" + slot(0) + " " + slot(1) + "}";
-      case OP2:
-        return "$" + std::string(opcName(Opc(p.meta() >> 7))) + ".i" + std::to_string(p.meta() & 127) + "(" +
-               slot(0) + " " + slot(1) + ")";
-      case SWI: {
-        const Table &t = b.tables[p.meta()];
-        std::string s = "?{";
-        for (auto &c : t.cases) s += std::to_string(c.first) + ":@" + b.nets[c.second].name + " ";
-        return s + "else:@" + b.nets[t.dflt].name + "}" + slot(0);
-      }
-      case TREE: return "[" + slot(0) + " " + slot(1) + "]";
-      case FRESH: return "new" + std::to_string(p.idx()) + (p.meta() == Zeros ? ":0" : p.meta() == Ones ? ":-1" : "");
-      case GET: case SET:
-        return (p.tag() == GET ? "get." : "set.") + std::to_string(p.meta()) + "(" + slot(0) + " " + slot(1) + ")";
-      case AT: return "at" + std::to_string(p.meta()) + "(" + slot(0) + " " + slot(1) + ")";
-      default: return "<?>";
-      }
-    };
-    os << "@" << n.name << " = ";
-    if (n.trap) {
-      os << "trap\n\n";
-      continue;
+  auto reg = [&](int32_t r) { return r < 0 ? std::to_string(b.consts[-1 - r]) : "r" + std::to_string(r); };
+  auto list = [&](uint32_t at, uint32_t n, bool raw = false) {
+    std::string s;
+    for (uint32_t i = 0; i < n; i++) s += (i ? ", " : "") + reg(raw ? b.lists[at + i] : b.lists[at + i] >> 1);
+    return s;
+  };
+  std::map<uint32_t, uint32_t> starts;
+  for (uint32_t k = 0; k < b.blocks.size(); k++)
+    if (b.blocks[k].rets) starts[b.blocks[k].start] = k;
+  for (uint32_t at = 0; at < b.code.size(); at++) {
+    if (auto s = starts.find(at); s != starts.end()) {
+      const Block &k = b.blocks[s->second];
+      os << (at ? "\n" : "") << "@" << k.name << "(";
+      for (size_t i = 0; i < k.params.size(); i++) os << (i ? ", " : "") << reg(k.params[i]);
+      os << "):\n";
     }
-    os << show(show, n.root) << "\n";
-    for (auto &r : n.redexes) os << "  & " << show(show, r.first) << " ~ " << show(show, r.second) << "\n";
+    const Code &c = b.code[at];
+    os << "  " << at << ": ";
+    switch (Act(c.act)) {
+    case Act::Move: os << reg(c.c) << " = " << reg(c.a); break;
+    case Act::Drop:
+      os << "erase";
+      for (int32_t r : {c.a, c.b, c.c})
+        if (r >= 0) os << " " << reg(r);
+      break;
+    case Act::Goto: os << "goto @" << b.blocks[c.x].name; break;
+    case Act::Branch:
+    case Act::Switch:
+      os << "switch " << reg(c.a) << " {";
+      for (size_t i = 0; i < b.tables[c.x].ways.size(); i++) {
+        auto &w = b.tables[c.x].ways[i];
+        os << (i + 1 < b.tables[c.x].ways.size() ? std::to_string(w.label) : "else") << ": "
+           << (w.code < 0 ? "@" + b.blocks[w.block].name : std::to_string(w.code)) << (i + 1 < b.tables[c.x].ways.size() ? ", " : "}");
+      }
+      break;
+    case Act::Call: {
+      const Block &to = b.blocks[c.a];
+      os << list(c.x + to.params.size(), to.rets, true) << " = call @" << to.name << "(" << list(c.x, to.params.size()) << ")";
+      break;
+    }
+    case Act::Wire: os << reg(c.a) << ", " << reg(c.b) << " = wire"; break;
+    case Act::Give: os << "give " << list(c.x, c.a); break;
+    case Act::Return: os << "return " << list(c.x, c.a); break;
+    case Act::Trap: os << "trap"; break;
+    case Act::Select: os << reg(c.x) << " = select " << reg(c.a) << ", " << reg(c.b) << ", " << reg(c.c); break;
+    case Act::Fresh: os << reg(c.c) << " = new." << c.x << (c.width == Zeros ? " zeros" : c.width == Ones ? " ones" : ""); break;
+    case Act::Literal:
+      os << reg(c.c) << " = new";
+      for (int64_t v : b.literals[c.x]) os << " " << v;
+      break;
+    case Act::Copy: os << reg(c.c) << " = copy " << reg(c.a); break;
+    case Act::Read: os << reg(c.c) << (c.width & Moved ? " = move " : " = ") << reg(c.a) << "[" << reg(c.b) << (c.width ? "...]" : "]"); break;
+    case Act::Write: os << reg(c.a) << "[" << reg(c.b) << (c.width ? "...] = " : "] = ") << reg(c.c); break;
+    default: os << reg(c.c) << " = " << opcName(Opc(c.act)) << ".i" << (int)c.width << " " << reg(c.a) << ", " << reg(c.b);
+    }
     os << "\n";
   }
 }
 
-// ---- runtime ----
 namespace {
-int64_t evalOp(Opc op, unsigned w, int64_t a, int64_t b) {
-  uint64_t x = zeroExt(a, w), y = zeroExt(b, w);
-  auto flag = [](bool v) -> int64_t { return v ? -1 : 0; };
-  switch (op) {
-  case Opc::Add: return canon(x + y, w);
-  case Opc::Sub: return canon(x - y, w);
-  case Opc::Mul: return canon(x * y, w);
-  case Opc::SDiv:
-  case Opc::SRem:
-    if (!b) fatal("division by zero");
-    if (b == -1) return op == Opc::SDiv ? canon(0 - x, w) : 0;
-    return canon(op == Opc::SDiv ? a / b : a % b, w);
-  case Opc::UDiv:
-  case Opc::URem:
-    if (!y) fatal("division by zero");
-    return canon(op == Opc::UDiv ? x / y : x % y, w);
-  case Opc::And: return canon(x & y, w);
-  case Opc::Or: return canon(x | y, w);
-  case Opc::Xor: return canon(x ^ y, w);
-  // Shifting by the width or more is undefined in C++; we give 0.
-  case Opc::Shl: return y >= w ? 0 : canon(x << y, w);
-  case Opc::LShr: return y >= w ? 0 : canon(x >> y, w);
-  case Opc::AShr: return y >= w ? 0 : canon(a >> y, w);
-  case Opc::Eq: return flag(a == b);
-  case Opc::Ne: return flag(a != b);
-  case Opc::SLt: return flag(a < b);
-  case Opc::SLe: return flag(a <= b);
-  case Opc::SGt: return flag(a > b);
-  case Opc::SGe: return flag(a >= b);
-  case Opc::ULt: return flag(x < y);
-  case Opc::ULe: return flag(x <= y);
-  case Opc::UGt: return flag(x > y);
-  case Opc::UGe: return flag(x >= y);
-  case Opc::SMax: return a > b ? a : b;
-  case Opc::SMin: return a < b ? a : b;
-  case Opc::UMax: return x > y ? a : b;
-  case Opc::UMin: return x < y ? a : b;
-  }
-  fatal("internal: bad operator");
-}
-
-struct Machine {
-  const Book &book;
-  uint64_t maxNodes;
-  Stats &st;
-  std::vector<Node> arena;
-  std::vector<uint32_t> freeList;
-  std::vector<Redex> stack; // last in, first out: depth-first keeps memory small
-  std::vector<uint32_t> remap;
-
-  uint32_t alloc() {
-    if (!freeList.empty()) {
-      uint32_t n = freeList.back();
-      freeList.pop_back();
-      return n;
-    }
-    if (arena.size() >= maxNodes)
-      fatal("out of nodes (" + std::to_string(maxNodes) + "); raise --max-nodes if this is expected");
-    arena.push_back({});
-    return arena.size() - 1;
-  }
-  void release(uint32_t n) { freeList.push_back(n); }
-  Port &slot(uint32_t s) { return arena[s / 2][s % 2]; }
-
-  void link(Port a, Port b) {
-    if (a.tag() != AUX && b.tag() != AUX) {
-      stack.push_back({a, b});
-      return;
-    }
-    if (a.tag() == AUX) slot(a.idx()) = b;
-    if (b.tag() == AUX) slot(b.idx()) = a;
-  }
-
-  Port makeNum(int64_t v) {
-    if (fitsInline(v)) return inlineNum(v);
-    uint32_t n = alloc();
-    arena[n][0].bits = (uint64_t)v;
-    return Port::make(BOX, n);
-  }
-  int64_t takeNum(Port p) {
-    if (p.tag() == NUM) return p.num();
-    int64_t v = (int64_t)arena[p.idx()][0].bits;
-    release(p.idx());
-    return v;
-  }
-
-  void expand(uint32_t id, Port args) {
-    const Net &net = book.nets[id];
-    if (net.trap) fatal("reached code that C++ marks unreachable (in " + net.name + ")");
-    remap.resize(net.nodes.size());
-    for (auto &r : remap) r = alloc();
-    auto move = [&](Port p) -> Port {
-      switch (p.tag()) {
-      case NUM: case REF: case ERA: case FRESH: return p;
-      case BOX: return makeNum(book.consts[p.idx()]);
-      case AUX: return Port::make(AUX, 2 * remap[p.idx() / 2] + p.idx() % 2);
-      default: return Port::make(p.tag(), remap[p.idx()], p.meta());
-      }
-    };
-    for (size_t i = 0; i < net.nodes.size(); i++)
-      for (int s = 0; s < 2; s++) {
-        Port q = move(net.nodes[i][s]); // may grow the arena
-        arena[remap[i]][s] = q;
-      }
-    for (auto &r : net.redexes) {
-      Port a = move(r.first), b = move(r.second);
-      stack.push_back({a, b});
-    }
-    link(move(net.root), args);
-  }
-
-  // GET or SET (b) meets a subtree or an untouched element (a).
-  void walk(Port a, Port b) {
-    uint32_t n = b.idx();
-    if (a.tag() == FRESH && a.idx() == 1) {
-      if (b.tag() == SET) return store(n);
-      if (a.meta() == Unset) fatal("an array element is read before it is written");
-      link(arena[n][0], inlineNum(a.meta() == Ones ? -1 : 0));
-      link(arena[n][1], a);
-      return release(n);
-    }
-    if (a.tag() == FRESH) { // build only the branch we walk through
-      uint32_t t = alloc();
-      arena[t] = {Port::make(FRESH, (a.idx() + 1) / 2, a.meta()), Port::make(FRESH, a.idx() / 2, a.meta())};
-      a = Port::make(TREE, t);
-    }
-    // Give the tree back now, with its child connected to where the access ends.
-    uint32_t t = a.idx(), s = b.meta() & 1;
-    Port child = arena[t][s], out = arena[n][1];
-    arena[t][s] = Port::make(AUX, 2 * n + 1);
-    arena[n][1] = Port::make(AUX, 2 * t + s);
-    link(out, a);
-    link(Port::make(b.tag(), n, b.meta() >> 1), child);
-  }
-  void store(uint32_t n) {
-    Port v = arena[n][0], out = arena[n][1];
-    release(n);
-    link(out, v);
-  }
-
-  void step(Port a, Port b) {
-    if (a.tag() > b.tag()) std::swap(a, b);
-    uint32_t n = b.idx();
-    if (a.tag() == NUM || a.tag() == BOX) {
-      switch (b.tag()) {
-      case ERA:
-        st.erase++;
-        takeNum(a);
-        return;
-      case DUP: {
-        st.dup++;
-        int64_t v = takeNum(a);
-        link(arena[n][0], makeNum(v));
-        link(arena[n][1], makeNum(v));
-        release(n);
-        return;
-      }
-      case OP2: { // left operand arrived; turn to face the right one
-        st.op++;
-        Port rhs = arena[n][0];
-        arena[n][0] = a;
-        link(Port::make(OP1, n, b.meta()), rhs);
-        return;
-      }
-      case OP1: {
-        st.op++;
-        int64_t y = takeNum(a), x = takeNum(arena[n][0]);
-        Port out = arena[n][1];
-        release(n);
-        link(out, makeNum(evalOp(Opc(b.meta() >> 7), b.meta() & 127, x, y)));
-        return;
-      }
-      case SWI: {
-        st.swi++;
-        int64_t v = takeNum(a);
-        const Table &t = book.tables[b.meta()];
-        int to = t.dflt;
-        for (auto &c : t.cases)
-          if (c.first == v) {
-            to = c.second;
-            break;
-          }
-        Port args = arena[n][0];
-        release(n);
-        link(Port::make(REF, to), args);
-        return;
-      }
-      case GET: { // the element stays in the tree, so copy it
-        st.tree++;
-        int64_t v = takeNum(a);
-        link(arena[n][0], makeNum(v));
-        link(arena[n][1], makeNum(v));
-        release(n);
-        return;
-      }
-      case SET:
-        st.tree++;
-        takeNum(a);
-        return store(n);
-      case AT: {
-        st.tree++;
-        int64_t i = takeNum(a);
-        if (i < 0 || i >= b.meta())
-          fatal("array index " + std::to_string(i) + " is out of range for " + std::to_string(b.meta()) + " elements");
-        Port tree = arena[n][0], to = arena[n][1];
-        release(n);
-        link(Port::make(to.tag(), to.idx(), i), tree);
-        return;
-      }
-      default: break;
-      }
-    } else if ((a.tag() == TREE || a.tag() == FRESH) && (b.tag() == GET || b.tag() == SET)) {
-      st.tree++;
-      return walk(a, b);
-    } else if (a.tag() == ERA && b.tag() == FRESH) {
-      st.erase++;
-      return;
-    } else if (a.tag() == ERA && b.tag() == TREE) {
-      st.erase++;
-      link(a, arena[n][0]);
-      link(a, arena[n][1]);
-      return release(n);
-    } else if (a.tag() == REF && b.tag() == PAIR) {
-      st.expand++;
-      return expand(a.idx(), b);
-    } else if (a.tag() == PAIR && b.tag() == PAIR) {
-      st.pair++;
-      uint32_t m = a.idx();
-      // Read the second slots only after the first link: it may rewrite them.
-      link(arena[m][0], arena[n][0]);
-      link(arena[m][1], arena[n][1]);
-      release(m);
-      release(n);
-      return;
-    }
-    fatal("internal: no rule for tags " + std::to_string(a.tag()) + " and " + std::to_string(b.tag()));
-  }
+struct Single : Rules<Single, false> {
+  using Rules::Rules;
+  void tick() {}
+  bool hungry() { return false; }
 };
 } // namespace
 
-int64_t run(const Book &b, const std::vector<int64_t> &args, uint64_t maxNodes, Stats &st) {
-  Machine m{b, maxNodes, st, {}, {}, {}, {}};
-  uint32_t rootNode = m.alloc(); // slot 0 receives the result
-  Port last = Port::make(AUX, 2 * rootNode);
-  std::vector<int64_t> xs = args;
-  if (xs.empty()) xs.push_back(0);
-  for (size_t i = xs.size(); i-- > 0;) {
-    uint32_t n = m.alloc();
-    Port v = m.makeNum(xs[i]);
-    m.link(Port::make(AUX, 2 * n), v);
-    m.link(Port::make(AUX, 2 * n + 1), last);
-    last = Port::make(PAIR, n);
-  }
-  m.link(Port::make(REF, b.entry), last);
-  while (!m.stack.empty()) {
-    st.peakStack = std::max<uint64_t>(st.peakStack, m.stack.size());
-    auto [x, y] = m.stack.back();
-    m.stack.pop_back();
-    m.step(x, y);
-  }
-  st.peakNodes = m.arena.size();
-  Port r = m.arena[rootNode][0];
-  if (r.tag() != NUM && r.tag() != BOX) fatal("internal: the net stopped without a result");
-  int64_t v = m.takeNum(r);
-  // Everything except the root must have been consumed.
-  if (m.freeList.size() + 1 != m.arena.size()) fatal("internal: the net leaked nodes");
-  return v;
+int64_t run(const Book &book, const std::vector<int64_t> &args, uint64_t maxNodes, Stats &st) {
+  Memory<Node> nodes(maxNodes);
+  Memory<Cell> wires(maxNodes);
+  auto m = std::make_unique<Single>(book, nodes, wires);
+  Port result = m->start(args);
+  while (!m->stack.empty()) m->next();
+  return finish(*m, result, std::vector{&m->base()}, st);
 }

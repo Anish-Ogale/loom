@@ -1,0 +1,278 @@
+// std::string for inetcc: a size and a tree of characters that grows as needed.
+// As in the standard one, a '\0' always follows the last character.
+#pragma once
+#include <__fwd/string.h>
+#include <cctype>
+#include <vector>
+
+_LIBCPP_BEGIN_NAMESPACE_STD
+#define _INET inline __attribute__((__always_inline__))
+
+template <class C> _INET size_t __inet_length(const C *s) {
+  size_t k = 0;
+  while (s[k] != C()) k++;
+  return k;
+}
+template <class P> using __inet_if_pointer = enable_if_t<is_pointer<P>::value, int>;
+template <class It> using __inet_if_iterator = typename iterator_traits<It>::iterator_category;
+
+template <class C, class Tr, class A> class basic_string {
+  static constexpr size_t cap = (size_t(1) << 27) / sizeof(C); // a limit, not an allocation
+  size_t n;
+  union { C d[cap]; };
+
+  _INET void length(size_t k) { d[k] = C(); n = k; }
+  _INET void put(size_t at, const C *s, size_t k) { for (size_t i = 0; i < k; i++) d[at + i] = s[i]; }
+  _INET static size_t least(size_t a, size_t b) { return a < b ? a : b; }
+  _INET void check(size_t pos) const { __inet_index(pos, n + 1); }
+  _INET void open(size_t at, size_t k) { for (size_t i = n; i > at; i--) d[i - 1 + k] = d[i - 1]; } // make room
+  _INET void close(size_t at, size_t k) { for (size_t i = at; i + k < n; i++) d[i] = d[i + k]; }
+  _INET bool matches(size_t at, const C *s, size_t k) const {
+    size_t i = 0;
+    while (i < k && d[at + i] == s[i]) i++;
+    return i == k;
+  }
+  _INET static bool among(C c, const C *s, size_t k) {
+    size_t i = 0;
+    while (i < k && !(s[i] == c)) i++;
+    return i < k;
+  }
+  _INET size_t search(const C *s, size_t k, size_t pos) const {
+    for (; pos + k <= n && pos <= n; pos++)
+      if (matches(pos, s, k)) return pos;
+    return npos;
+  }
+  _INET size_t searchBack(const C *s, size_t k, size_t pos) const {
+    if (k > n) return npos;
+    for (size_t i = least(pos, n - k) + 1; i > 0; i--)
+      if (matches(i - 1, s, k)) return i - 1;
+    return npos;
+  }
+  _INET size_t scan(const C *s, size_t k, size_t pos, bool in) const {
+    for (; pos < n; pos++)
+      if (among(d[pos], s, k) == in) return pos;
+    return npos;
+  }
+  _INET size_t scanBack(const C *s, size_t k, size_t pos, bool in) const {
+    for (size_t i = n == 0 ? 0 : least(pos, n - 1) + 1; i > 0; i--)
+      if (among(d[i - 1], s, k) == in) return i - 1;
+    return npos;
+  }
+  _INET int order(const C *s, size_t k) const {
+    size_t i = 0;
+    while (i < n && i < k && d[i] == s[i]) i++;
+    if (i < n && i < k) return make_unsigned_t<C>(d[i]) < make_unsigned_t<C>(s[i]) ? -1 : 1;
+    return n < k ? -1 : n > k;
+  }
+
+public:
+  using value_type = C;
+  using traits_type = Tr;
+  using allocator_type = A;
+  using size_type = size_t;
+  using difference_type = ptrdiff_t;
+  using reference = C &;
+  using const_reference = const C &;
+  using pointer = C *;
+  using const_pointer = const C *;
+  using iterator = C *;
+  using const_iterator = const C *;
+  using reverse_iterator = __inet_reverse<C>;
+  using const_reverse_iterator = __inet_reverse<const C>;
+  static constexpr size_t npos = size_t(-1);
+
+  _INET basic_string() { length(0); }
+  _INET basic_string(const C *s) { size_t k = std::__inet_length(s); put(0, s, k); length(k); }
+  _INET basic_string(const C *s, size_t k) { put(0, s, k); length(k); }
+  _INET basic_string(size_t k, C c) { length(0); resize(k, c); }
+  _INET basic_string(const basic_string &o, size_t pos, size_t k = npos) { o.check(pos); k = least(k, o.n - pos); put(0, o.d + pos, k); length(k); }
+  template <class It, class = __inet_if_iterator<It>> _INET basic_string(It a, It b) { length(0); append(a, b); }
+  _INET basic_string(initializer_list<C> l) { put(0, l.begin(), l.size()); length(l.size()); }
+  _INET basic_string(const basic_string &o) : n(o.n) { __inet_copy(d, o.d); }
+  _INET basic_string(basic_string &&o) : n(o.n) { __inet_move(d, o.d); o.length(0); }
+  _INET basic_string &operator=(const basic_string &o) { n = o.n; __inet_copy(d, o.d); return *this; }
+  _INET basic_string &operator=(basic_string &&o) { basic_string t(static_cast<basic_string &&>(o)); n = t.n; __inet_move(d, t.d); return *this; }
+  _INET basic_string &operator=(const C *s) { return assign(s); }
+  _INET basic_string &operator=(C c) { d[0] = c; length(1); return *this; }
+  _INET basic_string &assign(const C *s) { size_t k = std::__inet_length(s); put(0, s, k); length(k); return *this; }
+  _INET basic_string &assign(const C *s, size_t k) { put(0, s, k); length(k); return *this; }
+  _INET basic_string &assign(const basic_string &o) { return *this = o; }
+  _INET basic_string &assign(size_t k, C c) { length(0); resize(k, c); return *this; }
+  template <class It, class = __inet_if_iterator<It>> _INET basic_string &assign(It a, It b) { return *this = basic_string(a, b); }
+
+  _INET size_t size() const { return n; }
+  _INET size_t length() const { return n; }
+  _INET size_t capacity() const { return n; }
+  _INET size_t max_size() const { return cap - 1; }
+  _INET bool empty() const { return n == 0; }
+  _INET void reserve(size_t = 0) {}
+  _INET void shrink_to_fit() {}
+  _INET void clear() { length(0); }
+  _INET void resize(size_t k, C c = C()) { for (size_t i = n; i < k; i++) d[i] = c; length(k); }
+
+  _INET C &operator[](size_t i) { return d[__inet_index(i, n + 1)]; } // s[s.size()] is '\0'
+  _INET const C &operator[](size_t i) const { return d[__inet_index(i, n + 1)]; }
+  _INET C &at(size_t i) { return d[__inet_index(i, n)]; }
+  _INET const C &at(size_t i) const { return d[__inet_index(i, n)]; }
+  _INET C &front() { return at(0); }
+  _INET const C &front() const { return at(0); }
+  _INET C &back() { return at(n - 1); }
+  _INET const C &back() const { return at(n - 1); }
+  _INET const C *c_str() const { return d; }
+  _INET const C *data() const { return d; }
+  _INET C *data() { return d; }
+
+  _INET C *begin() { return d; }
+  _INET C *end() { return d + n; }
+  _INET const C *begin() const { return d; }
+  _INET const C *end() const { return d + n; }
+  _INET const C *cbegin() const { return d; }
+  _INET const C *cend() const { return d + n; }
+  _INET reverse_iterator rbegin() { return reverse_iterator(end()); }
+  _INET reverse_iterator rend() { return reverse_iterator(begin()); }
+  _INET const_reverse_iterator rbegin() const { return const_reverse_iterator(end()); }
+  _INET const_reverse_iterator rend() const { return const_reverse_iterator(begin()); }
+
+  _INET void push_back(C c) { d[n] = c; length(n + 1); }
+  _INET void pop_back() { length(__inet_index(n - 1, n)); } // stops if the string is empty
+  _INET basic_string &append(const basic_string &o) { size_t k = o.n; put(n, o.d, k); length(n + k); return *this; }
+  _INET basic_string &append(const basic_string &o, size_t pos, size_t k = npos) { return append(o.substr(pos, k)); }
+  _INET basic_string &append(const C *s) { size_t k = std::__inet_length(s); put(n, s, k); length(n + k); return *this; }
+  _INET basic_string &append(const C *s, size_t k) { put(n, s, k); length(n + k); return *this; }
+  _INET basic_string &append(size_t k, C c) { resize(n + k, c); return *this; }
+  template <class It, class = __inet_if_iterator<It>> _INET basic_string &append(It a, It b) {
+    size_t k = n;
+    for (; a != b; ++a) d[k++] = *a;
+    length(k);
+    return *this;
+  }
+  _INET basic_string &operator+=(const basic_string &o) { return append(o); }
+  _INET basic_string &operator+=(const C *s) { return append(s); }
+  _INET basic_string &operator+=(C c) { push_back(c); return *this; }
+
+  _INET basic_string &insert(size_t pos, const C *s, size_t k) { check(pos); open(pos, k); put(pos, s, k); length(n + k); return *this; }
+  _INET basic_string &insert(size_t pos, const C *s) { return insert(pos, s, std::__inet_length(s)); }
+  _INET basic_string &insert(size_t pos, const basic_string &o) { basic_string t(o); return insert(pos, t.d, t.n); }
+  _INET basic_string &insert(size_t pos, size_t k, C c) { check(pos); open(pos, k); for (size_t i = 0; i < k; i++) d[pos + i] = c; length(n + k); return *this; }
+  template <class P, __inet_if_pointer<P> = 0> _INET C *insert(P p, C c) { size_t at = p - d; insert(at, 1, c); return d + at; }
+  _INET basic_string &erase(size_t pos = 0, size_t k = npos) { check(pos); k = least(k, n - pos); close(pos, k); length(n - k); return *this; }
+  template <class P, __inet_if_pointer<P> = 0> _INET C *erase(P p) { size_t at = p - d; erase(at, 1); return d + at; }
+  template <class P, __inet_if_pointer<P> = 0> _INET C *erase(P a, P b) { size_t at = a - d; erase(at, size_t(b - a)); return d + at; }
+  _INET basic_string &replace(size_t pos, size_t k, const basic_string &o) { basic_string t(o); erase(pos, k); return insert(pos, t.d, t.n); }
+  _INET basic_string &replace(size_t pos, size_t k, const C *s) { erase(pos, k); return insert(pos, s); }
+  _INET basic_string substr(size_t pos = 0, size_t k = npos) const { return basic_string(*this, pos, k); }
+  _INET void swap(basic_string &o) { basic_string t(static_cast<basic_string &&>(o)); o = static_cast<basic_string &&>(*this); *this = static_cast<basic_string &&>(t); }
+
+  _INET size_t find(const basic_string &o, size_t pos = 0) const { return search(o.d, o.n, pos); }
+  _INET size_t find(const C *s, size_t pos = 0) const { return search(s, std::__inet_length(s), pos); }
+  _INET size_t find(C c, size_t pos = 0) const { while (pos < n && !(d[pos] == c)) pos++; return pos < n ? pos : npos; }
+  _INET size_t rfind(const basic_string &o, size_t pos = npos) const { return searchBack(o.d, o.n, pos); }
+  _INET size_t rfind(const C *s, size_t pos = npos) const { return searchBack(s, std::__inet_length(s), pos); }
+  _INET size_t rfind(C c, size_t pos = npos) const {
+    for (size_t i = n == 0 ? 0 : least(pos, n - 1) + 1; i > 0; i--)
+      if (d[i - 1] == c) return i - 1;
+    return npos;
+  }
+  _INET size_t find_first_of(const basic_string &o, size_t pos = 0) const { return scan(o.d, o.n, pos, true); }
+  _INET size_t find_first_of(const C *s, size_t pos = 0) const { return scan(s, std::__inet_length(s), pos, true); }
+  _INET size_t find_first_of(C c, size_t pos = 0) const { return find(c, pos); }
+  _INET size_t find_first_not_of(const basic_string &o, size_t pos = 0) const { return scan(o.d, o.n, pos, false); }
+  _INET size_t find_first_not_of(const C *s, size_t pos = 0) const { return scan(s, std::__inet_length(s), pos, false); }
+  _INET size_t find_first_not_of(C c, size_t pos = 0) const { while (pos < n && d[pos] == c) pos++; return pos < n ? pos : npos; }
+  _INET size_t find_last_of(const basic_string &o, size_t pos = npos) const { return scanBack(o.d, o.n, pos, true); }
+  _INET size_t find_last_of(const C *s, size_t pos = npos) const { return scanBack(s, std::__inet_length(s), pos, true); }
+  _INET size_t find_last_of(C c, size_t pos = npos) const { return rfind(c, pos); }
+  _INET size_t find_last_not_of(const basic_string &o, size_t pos = npos) const { return scanBack(o.d, o.n, pos, false); }
+  _INET size_t find_last_not_of(const C *s, size_t pos = npos) const { return scanBack(s, std::__inet_length(s), pos, false); }
+  _INET size_t find_last_not_of(C c, size_t pos = npos) const { C one[1] = {c}; return scanBack(one, 1, pos, false); }
+
+  _INET int compare(const basic_string &o) const { return order(o.d, o.n); }
+  _INET int compare(const C *s) const { return order(s, std::__inet_length(s)); }
+  _INET int compare(size_t pos, size_t k, const basic_string &o) const { return substr(pos, k).compare(o); }
+  _INET int compare(size_t pos, size_t k, const C *s) const { return substr(pos, k).compare(s); }
+  _INET bool equals(const basic_string &o) const { return n == o.n && matches(0, o.d, o.n); }
+  _INET bool equals(const C *s) const { size_t k = std::__inet_length(s); return n == k && matches(0, s, k); }
+  _INET bool starts_with(const basic_string &o) const { return o.n <= n && matches(0, o.d, o.n); }
+  _INET bool starts_with(const C *s) const { size_t k = std::__inet_length(s); return k <= n && matches(0, s, k); }
+  _INET bool starts_with(C c) const { return n && d[0] == c; }
+  _INET bool ends_with(const basic_string &o) const { return o.n <= n && matches(n - o.n, o.d, o.n); }
+  _INET bool ends_with(const C *s) const { size_t k = std::__inet_length(s); return k <= n && matches(n - k, s, k); }
+  _INET bool ends_with(C c) const { return n && d[n - 1] == c; }
+};
+
+#define _INET_T template <class C, class R, class A> _INET
+#define _INET_S basic_string<C, R, A>
+_INET_T _INET_S operator+(_INET_S a, const _INET_S &b) { a.append(b); return a; }
+_INET_T _INET_S operator+(_INET_S a, const C *b) { a.append(b); return a; }
+_INET_T _INET_S operator+(_INET_S a, C b) { a.push_back(b); return a; }
+_INET_T _INET_S operator+(const C *a, const _INET_S &b) { _INET_S t(a); t.append(b); return t; }
+_INET_T _INET_S operator+(C a, const _INET_S &b) { _INET_S t(1, a); t.append(b); return t; }
+_INET_T bool operator==(const _INET_S &a, const _INET_S &b) { return a.equals(b); }
+_INET_T bool operator==(const _INET_S &a, const C *b) { return a.equals(b); }
+_INET_T bool operator==(const C *a, const _INET_S &b) { return b.equals(a); }
+_INET_T bool operator!=(const _INET_S &a, const _INET_S &b) { return !a.equals(b); }
+_INET_T bool operator!=(const _INET_S &a, const C *b) { return !a.equals(b); }
+_INET_T bool operator!=(const C *a, const _INET_S &b) { return !b.equals(a); }
+#define _INET_ORDER(op)                                                                                                \
+  _INET_T bool operator op(const _INET_S &a, const _INET_S &b) { return a.compare(b) op 0; }                           \
+  _INET_T bool operator op(const _INET_S &a, const C *b) { return a.compare(b) op 0; }                                 \
+  _INET_T bool operator op(const C *a, const _INET_S &b) { return 0 op b.compare(a); }
+_INET_ORDER(<) _INET_ORDER(>) _INET_ORDER(<=) _INET_ORDER(>=)
+#undef _INET_ORDER
+_INET_T void swap(_INET_S &a, _INET_S &b) { a.swap(b); }
+
+_INET string __inet_digits(unsigned long long v, bool minus) {
+  char t[21];
+  size_t at = 21;
+  do t[--at] = char('0' + v % 10); while (v /= 10);
+  if (minus) t[--at] = '-';
+  return string(t + at, 21 - at);
+}
+_INET string to_string(long long v) { return std::__inet_digits(v < 0 ? 0ull - (unsigned long long)v : v, v < 0); }
+_INET string to_string(unsigned long long v) { return std::__inet_digits(v, false); }
+_INET string to_string(int v) { return std::to_string((long long)v); }
+_INET string to_string(long v) { return std::to_string((long long)v); }
+_INET string to_string(unsigned v) { return std::__inet_digits(v, false); }
+_INET string to_string(unsigned long v) { return std::__inet_digits(v, false); }
+
+// Stops where the standard ones throw: no digits, or a result out of range.
+_INET unsigned long long __inet_parse(const string &s, size_t &end, int base, unsigned long long low, unsigned long long high) {
+  size_t i = 0;
+  while (isspace((unsigned char)s[i])) i++;
+  bool minus = s[i] == '-';
+  if (minus || s[i] == '+') i++;
+  auto digit = [&s](size_t k) { int c = (unsigned char)s[k]; return isdigit(c) ? c - '0' : isalpha(c) ? (c | 32) - 'a' + 10 : 99; };
+  if ((base == 0 || base == 16) && s[i] == '0' && (s[i + 1] | 32) == 'x' && digit(i + 2) < 16) i += 2, base = 16;
+  else if (base == 0) base = s[i] == '0' ? 8 : 10;
+  unsigned long long v = 0, most = minus ? low : high;
+  size_t first = i;
+  for (int x; (x = digit(i)) < base; i++) {
+    if (v > (most - x) / base) __builtin_trap();
+    v = v * base + x;
+  }
+  if (i == first) __builtin_trap();
+  end = i;
+  return minus ? 0 - v : v;
+}
+#define _INET_PARSE(name, T, low, high)                                                                                \
+  _INET T name(const string &s, size_t *end, int base = 10) {                                                          \
+    size_t e = 0;                                                                                                      \
+    T v = (T)std::__inet_parse(s, e, base, low, high);                                                                 \
+    *end = e;                                                                                                          \
+    return v;                                                                                                          \
+  }                                                                                                                    \
+  _INET T name(const string &s, decltype(nullptr) = nullptr, int base = 10) { size_t e = 0; return name(s, &e, base); }
+_INET_PARSE(stoi, int, 1ull << 31, (1ull << 31) - 1)
+_INET_PARSE(stol, long, 1ull << 63, (1ull << 63) - 1)
+_INET_PARSE(stoll, long long, 1ull << 63, (1ull << 63) - 1)
+_INET_PARSE(stoul, unsigned long, ~0ull, ~0ull)
+_INET_PARSE(stoull, unsigned long long, ~0ull, ~0ull)
+#undef _INET_PARSE
+
+inline namespace literals { inline namespace string_literals {
+_INET string operator""s(const char *s, size_t n) { return string(s, n); }
+}}
+#undef _INET_T
+#undef _INET_S
+#undef _INET
+_LIBCPP_END_NAMESPACE_STD
