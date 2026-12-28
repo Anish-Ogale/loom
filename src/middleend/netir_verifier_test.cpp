@@ -1,0 +1,354 @@
+//===- netir_verifier_test.cpp - Independent verifier tests --------------===//
+//
+// Loom Phase 2, tickets T-404/T-405 (2026-12-25).
+// Tests the independent NetIRVerifier against: (1) a valid module (must
+// pass), (2) deliberately corrupted fixtures (must each be rejected with a
+// clean diagnostic, non-zero exit, no crash). The verifier is decoupled
+// from LinearizeSSA — these fixtures are hand-written net IR text, not
+// output of the producing pass.
+//
+// Exit 0 = all checks pass. Exit 1 = failure.
+//
+//===----------------------------------------------------------------------===//
+
+#include "NetIRVerifier.h"
+
+#include <iostream>
+#include <string>
+
+using namespace loom::middleend;
+
+#define CHECK(cond)                                                        \
+  do {                                                                     \
+    if (!(cond)) {                                                         \
+      std::cerr << "FAIL: " << #cond << " (line " << __LINE__ << ")\n";   \
+      return 1;                                                            \
+    }                                                                      \
+  } while (0)
+
+/// Builds a minimal valid net IR text for testing.
+std::string validModule() {
+  return R"(loom-net-ir v1
+function "main" "test.cpp:1:1" effect "pure"
+  params i32
+  returns i32
+  node 0 @inet.arg : i32 in [] out [0] loc "test.cpp:1:1"
+  node 1 @inet.const : i32 in [] out [1] loc "test.cpp:2:3"
+  node 2 @inet.op : i32 op vi:n32:add in [0,1] out [2] loc "test.cpp:2:3"
+  node 3 @inet.ret : i32 in [2] out [] loc "test.cpp:3:3"
+  wire 0 : i32 from 0:0 to 2:0
+  wire 1 : i32 from 1:0 to 2:1
+  wire 2 : i32 from 2:0 to 3:0
+end
+)";
+}
+
+int main() {
+  // --- Test 1: valid module passes ---
+  {
+    VerifierResult R = verifyNetIRText(validModule());
+    if (!R.Valid) {
+      std::cerr << "FAIL: valid module rejected:\n";
+      for (const auto &D : R.Diags)
+        std::cerr << "  " << D.str() << "\n";
+      return 1;
+    }
+  }
+
+  // --- Test 2: parse error (malformed text) ---
+  {
+    VerifierResult R = verifyNetIRText("loom-net-ir v2\n");
+    CHECK(!R.Valid);
+    CHECK(!R.Diags.empty());
+  }
+
+  // --- Test 3: δ on linear-only type (IoToken) ---
+  {
+    std::string Text = R"(loom-net-ir v1
+function "f" "t.cpp:1:1" effect "effectful"
+  params IoToken
+  returns IoToken
+  node 0 @inet.arg : IoToken in [] out [0] loc "t.cpp:1:1"
+  node 1 @inet.dup : IoToken in [0] out [1,2] loc "t.cpp:2:3"
+  node 2 @inet.io_finish : IoToken in [1] out [] loc "t.cpp:3:3"
+  node 3 @inet.io_finish : IoToken in [2] out [] loc "t.cpp:4:3"
+  wire 0 : IoToken from 0:0 to 1:0
+  wire 1 : IoToken from 1:1 to 2:0
+  wire 2 : IoToken from 1:2 to 3:0
+end
+)";
+    VerifierResult R = verifyNetIRText(Text);
+    CHECK(!R.Valid);
+    bool FoundDupOnToken = false;
+    for (const auto &D : R.Diags)
+      if (D.Code == "LOOM-VER-021" || D.Code == "LOOM-VER-020")
+        FoundDupOnToken = true;
+    CHECK(FoundDupOnToken);
+  }
+
+  // --- Test 4: ε on non-erasable type (IoToken) ---
+  {
+    std::string Text = R"(loom-net-ir v1
+function "f" "t.cpp:1:1" effect "effectful"
+  params IoToken
+  returns
+  node 0 @inet.arg : IoToken in [] out [0] loc "t.cpp:1:1"
+  node 1 @inet.erase : IoToken in [0] out [] loc "t.cpp:2:3"
+  wire 0 : IoToken from 0:0 to 1:0
+end
+)";
+    VerifierResult R = verifyNetIRText(Text);
+    CHECK(!R.Valid);
+    bool FoundEraseOnToken = false;
+    for (const auto &D : R.Diags)
+      if (D.Code == "LOOM-VER-025" || D.Code == "LOOM-VER-024")
+        FoundEraseOnToken = true;
+    CHECK(FoundEraseOnToken);
+  }
+
+  // --- Test 5: zero-use non-erasable value ---
+  {
+    std::string Text = R"(loom-net-ir v1
+function "f" "t.cpp:1:1" effect "effectful"
+  params IoToken
+  returns
+  node 0 @inet.arg : IoToken in [] out [0] loc "t.cpp:1:1"
+  node 1 @inet.io_finish : IoToken in [] out [] loc "t.cpp:2:3"
+  wire 0 : IoToken from 0:0 to 4294967295:0
+end
+)";
+    // Wire 0 has consumer UINT32_MAX (dangling). The arg's output wire 0
+    // has zero real uses and IoToken is non-erasable.
+    VerifierResult R = verifyNetIRText(Text);
+    CHECK(!R.Valid);
+  }
+
+  // --- Test 6: unapproved integer width ---
+  {
+    std::string Text = R"(loom-net-ir v1
+function "f" "t.cpp:1:1" effect "pure"
+  params i64
+  returns i64
+  node 0 @inet.arg : i64 in [] out [0] loc "t.cpp:1:1"
+  node 1 @inet.ret : i64 in [0] out [] loc "t.cpp:2:3"
+  wire 0 : i64 from 0:0 to 1:0
+end
+)";
+    // Note: i64 won't even parse (parseType rejects it), so this tests the
+    // parse-level rejection.
+    VerifierResult R = verifyNetIRText(Text);
+    CHECK(!R.Valid);
+  }
+
+  // --- Test 7: multiple io_start in one function ---
+  {
+    std::string Text = R"(loom-net-ir v1
+function "f" "t.cpp:1:1" effect "effectful"
+  params
+  returns
+  node 0 @inet.io_start : IoToken in [] out [0] loc "t.cpp:2:3"
+  node 1 @inet.io_start : IoToken in [] out [1] loc "t.cpp:3:3"
+  node 2 @inet.io_finish : IoToken in [0] out [] loc "t.cpp:4:3"
+  node 3 @inet.io_finish : IoToken in [1] out [] loc "t.cpp:5:3"
+  wire 0 : IoToken from 0:0 to 2:0
+  wire 1 : IoToken from 1:0 to 3:0
+end
+)";
+    VerifierResult R = verifyNetIRText(Text);
+    CHECK(!R.Valid);
+    bool FoundMultiStart = false;
+    for (const auto &D : R.Diags)
+      if (D.Code == "LOOM-VER-041")
+        FoundMultiStart = true;
+    CHECK(FoundMultiStart);
+  }
+
+  // --- Test 8: consumer port with multiple wires (linearity violation) ---
+  {
+    std::string Text = R"(loom-net-ir v1
+function "f" "t.cpp:1:1" effect "pure"
+  params i32 i32
+  returns i32
+  node 0 @inet.arg : i32 in [] out [0] loc "t.cpp:1:1"
+  node 1 @inet.arg : i32 in [] out [1] loc "t.cpp:1:1"
+  node 2 @inet.op : i32 op vi:n32:add in [0,1] out [2] loc "t.cpp:2:3"
+  node 3 @inet.ret : i32 in [2] out [] loc "t.cpp:3:3"
+  wire 0 : i32 from 0:0 to 2:0
+  wire 1 : i32 from 1:0 to 2:0
+  wire 2 : i32 from 2:0 to 3:0
+end
+)";
+    // Both wire 0 and wire 1 target consumer port 2:0 — linearity violation.
+    VerifierResult R = verifyNetIRText(Text);
+    CHECK(!R.Valid);
+    bool FoundLinearity = false;
+    for (const auto &D : R.Diags)
+      if (D.Code == "LOOM-VER-011")
+        FoundLinearity = true;
+    CHECK(FoundLinearity);
+  }
+
+  // --- Test 9: δ with wrong arity (1 output instead of >=2) ---
+  {
+    std::string Text = R"(loom-net-ir v1
+function "f" "t.cpp:1:1" effect "pure"
+  params i32
+  returns i32
+  node 0 @inet.arg : i32 in [] out [0] loc "t.cpp:1:1"
+  node 1 @inet.dup : i32 in [0] out [1] loc "t.cpp:2:3"
+  node 2 @inet.ret : i32 in [1] out [] loc "t.cpp:3:3"
+  wire 0 : i32 from 0:0 to 1:0
+  wire 1 : i32 from 1:1 to 2:0
+end
+)";
+    VerifierResult R = verifyNetIRText(Text);
+    CHECK(!R.Valid);
+    bool FoundArity = false;
+    for (const auto &D : R.Diags)
+      if (D.Code == "LOOM-VER-023")
+        FoundArity = true;
+    CHECK(FoundArity);
+  }
+
+  // --- Test 10: return count mismatch ---
+  {
+    std::string Text = R"(loom-net-ir v1
+function "f" "t.cpp:1:1" effect "pure"
+  params i32
+  returns i32 i32
+  node 0 @inet.arg : i32 in [] out [0] loc "t.cpp:1:1"
+  node 1 @inet.ret : i32 in [0] out [] loc "t.cpp:2:3"
+  wire 0 : i32 from 0:0 to 1:0
+end
+)";
+    VerifierResult R = verifyNetIRText(Text);
+    CHECK(!R.Valid);
+    bool FoundRetMismatch = false;
+    for (const auto &D : R.Diags)
+      if (D.Code == "LOOM-VER-060")
+        FoundRetMismatch = true;
+    CHECK(FoundRetMismatch);
+  }
+
+  // --- Test 11: duplicate node id ---
+  {
+    std::string Text = R"(loom-net-ir v1
+function "f" "t.cpp:1:1" effect "pure"
+  params i32
+  returns i32
+  node 0 @inet.arg : i32 in [] out [0] loc "t.cpp:1:1"
+  node 0 @inet.const : i32 in [] out [1] loc "t.cpp:2:3"
+  node 1 @inet.ret : i32 in [0] out [] loc "t.cpp:3:3"
+  wire 0 : i32 from 0:0 to 1:0
+  wire 1 : i32 from 0:0 to 4294967295:0
+end
+)";
+    VerifierResult R = verifyNetIRText(Text);
+    CHECK(!R.Valid);
+    bool FoundDup = false;
+    for (const auto &D : R.Diags)
+      if (D.Code == "LOOM-VER-004")
+        FoundDup = true;
+    CHECK(FoundDup);
+  }
+
+  // --- Test 12: determinism — valid module round-trips byte-identically ---
+  {
+    NetModule M;
+    std::string Err;
+    CHECK(NetModule::parse(validModule(), M, Err));
+    std::string S1 = M.serialize();
+    NetModule M2;
+    CHECK(NetModule::parse(S1, M2, Err));
+    std::string S2 = M2.serialize();
+    CHECK(S1 == S2);
+  }
+
+  // --- Test 13 (N6): empty module rejected (LOOM-VER-100) ---
+  {
+    VerifierResult R = verifyNetIRText("loom-net-ir v1\n");
+    CHECK(!R.Valid);
+    bool Found = false;
+    for (const auto &D : R.Diags)
+      if (D.Code == "LOOM-VER-100")
+        Found = true;
+    CHECK(Found);
+  }
+
+  // --- Test 14 (N6): empty function rejected (LOOM-VER-101) ---
+  {
+    std::string Text = R"(loom-net-ir v1
+function "f" "t.cpp:1:1" effect "pure"
+  params
+  returns
+end
+)";
+    VerifierResult R = verifyNetIRText(Text);
+    CHECK(!R.Valid);
+    bool Found = false;
+    for (const auto &D : R.Diags)
+      if (D.Code == "LOOM-VER-101")
+        Found = true;
+    CHECK(Found);
+  }
+
+  // --- Test 15 (N1): constant values preserved in round-trip ---
+  {
+    std::string Text = R"(loom-net-ir v1
+function "f" "t.cpp:1:1" effect "pure"
+  params
+  returns u32
+  node 0 @inet.const : u32 value 42 in [] out [0] loc "t.cpp:2:3"
+  node 1 @inet.ret : bool in [0] out [] loc "t.cpp:3:3"
+  wire 0 : u32 from 0:0 to 1:0
+end
+)";
+    NetModule M;
+    std::string Err;
+    CHECK(NetModule::parse(Text, M, Err));
+    CHECK(M.Functions.size() == 1);
+    bool FoundConst = false;
+    for (const auto &N : M.Functions[0].Nodes) {
+      if (N.Kind == NetNodeKind::Const) {
+        CHECK(N.ConstValue == 42);
+        FoundConst = true;
+      }
+    }
+    CHECK(FoundConst);
+    // Round-trip preserves the value.
+    std::string S1 = M.serialize();
+    NetModule M2;
+    CHECK(NetModule::parse(S1, M2, Err));
+    for (const auto &N : M2.Functions[0].Nodes) {
+      if (N.Kind == NetNodeKind::Const)
+        CHECK(N.ConstValue == 42);
+    }
+  }
+
+  // --- Test 16 (Watchdog N-5): node kinds not representable in v1 lowering
+  // (Branch here) are rejected with LOOM-VER-120 ---
+  {
+    std::string Text = R"(loom-net-ir v1
+function "_Z4demov" "repro.cpp:1:1" effect "effectful"
+  params 
+  returns 
+  node 0 @inet.io_start : IoToken in [] out [0] loc "repro.cpp:2:1"
+  node 1 @inet.io_finish : IoToken in [0] out [] loc "repro.cpp:3:1"
+  node 2 @inet.branch : bool in [] out [1] loc "repro.cpp:4:1"
+  node 3 @inet.ret : bool in [] out [] loc "repro.cpp:5:1"
+  wire 0 : IoToken from 0:0 to 1:0
+  wire 1 : bool from 2:0 to 3:0
+end
+)";
+    VerifierResult R = verifyNetIRText(Text);
+    CHECK(!R.Valid);
+    bool Found120 = false;
+    for (const auto &D : R.Diags)
+      if (D.Code == "LOOM-VER-120")
+        Found120 = true;
+    CHECK(Found120);
+  }
+
+  std::cout << "netir_verifier_test: ALL PASS\n";
+  return 0;
+}

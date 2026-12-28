@@ -1,0 +1,780 @@
+//===- IvyEmitter.cpp - Loom Net IR -> Ivy text emitter -------------------===//
+//
+// Loom Phase 3 (Stage B), 2026-12-27. See IvyEmitter.h for the emission
+// contract and the pinned-commit references.
+//
+//===----------------------------------------------------------------------===//
+
+#include "IvyEmitter.h"
+
+#include <algorithm>
+#include <map>
+#include <set>
+#include <sstream>
+
+using loom::middleend::NetFunction;
+using loom::middleend::NetModule;
+using loom::middleend::NetNode;
+using loom::middleend::NetNodeKind;
+using loom::middleend::NetType;
+using loom::middleend::NetTypeKind;
+using loom::middleend::NetWire;
+using loom::middleend::PrimOp;
+
+namespace loom::backend {
+namespace {
+
+/// Per-net emission state.
+struct NetEmitter {
+  const NetFunction &F;
+  const NetModule &M;
+  /// Transitive "contains IO operations" map (qualified name -> bool),
+  /// computed by emitIvyModule. Calls to IO-containing callees thread the
+  /// implicit IO context; calls to pure callees get an isolated pass-through
+  /// IO pair so the explicit token chain is undisturbed.
+  const std::map<std::string, bool> *ContainsIO = nullptr;
+  std::ostringstream Out;
+  std::string Err;
+  std::uint32_t FreshCounter = 0;
+
+  /// Current implicit IO-context wire name (see IvyEmitter.h contract).
+  std::string CurIO;
+  /// io_in / io_out portal wire names.
+  std::string IOIn, IOOut;
+  /// Collected portal wires.
+  std::vector<std::string> ParamWires;
+  std::vector<std::string> ReturnWires;
+
+  explicit NetEmitter(const NetFunction &Fn, const NetModule &Mod,
+                     const std::map<std::string, bool> &CIO)
+      : F(Fn), M(Mod) {
+    ContainsIO = &CIO;
+  }
+
+  bool fail(const std::string &Code, const std::string &Msg) {
+    if (Err.empty())
+      Err = "[" + Code + "] " + F.QualifiedName + ": " + Msg;
+    return false;
+  }
+
+  std::string fresh() { return "f" + std::to_string(FreshCounter++); }
+
+  static std::string wireName(std::uint32_t Id) {
+    return "w" + std::to_string(Id);
+  }
+
+  const NetNode *findNode(std::uint32_t Id) const { return F.findNode(Id); }
+
+  /// Right-nested x-chain over slot tree texts (interface/mirror shapes).
+  static std::string chainSlots(const std::vector<std::string> &Slots,
+                                std::size_t Index = 0) {
+    if (Index + 1 >= Slots.size())
+      return Slots[Index];
+    return "ivm:x(" + Slots[Index] + " " + chainSlots(Slots, Index + 1) + ")";
+  }
+
+  /// Tree over an ordered wire list: empty -> eraser, 1 -> bare wire,
+  /// >=2 -> right-nested x-chain ending bare (upstream tuple convention).
+  static std::string buildTree(const std::vector<std::string> &Wires,
+                                std::size_t Index = 0) {
+    if (Wires.empty())
+      return "ivm:eraser";
+    if (Index + 1 >= Wires.size())
+      return Wires[Index];
+    return "ivm:x(" + Wires[Index] + " " + buildTree(Wires, Index + 1) + ")";
+  }
+
+  /// Maps a PrimOp to its pinned extrinsic label and operand order.
+  /// Returns false for ops with no exact pinned primitive.
+  struct OpMapping {
+    std::string Label;
+    bool Swapped = false; ///< pri takes input 1, aux0 takes input 0
+  };
+  static bool mapPrimOp(PrimOp Op, OpMapping &Out) {
+    switch (Op) {
+    // Swapped-operand comparisons: a > b === b < a (exact).
+    case PrimOp::N32Gt: Out = {"vi:n32:lt", true}; return true;
+    case PrimOp::N32Ge: Out = {"vi:n32:le", true}; return true;
+    case PrimOp::I32Gt: Out = {"vi:i32:lt", true}; return true;
+    case PrimOp::I32Ge: Out = {"vi:i32:le", true}; return true;
+    case PrimOp::F32Gt: Out = {"vi:f32:lt", true}; return true;
+    case PrimOp::F32Ge: Out = {"vi:f32:le", true}; return true;
+    case PrimOp::F64Gt: Out = {"vi:f64:lt", true}; return true;
+    case PrimOp::F64Ge: Out = {"vi:f64:le", true}; return true;
+    // Legacy legalization ops (no longer produced by the middle-end, which
+    // decomposes them into primitive chains; mapped here defensively).
+    case PrimOp::Mask8: Out = {"vi:n32:and", false}; return true;
+    case PrimOp::Mask16: Out = {"vi:n32:and", false}; return true;
+    case PrimOp::ZeroExt8: Out = {"vi:n32:and", false}; return true;
+    case PrimOp::ZeroExt16: Out = {"vi:n32:and", false}; return true;
+    default: break;
+    }
+    const char *Label = loom::middleend::toString(Op);
+    if (Label[0] == '@')
+      return false; // Loom-level label without a direct pinned primitive
+    Out = {Label, false};
+    return true;
+  }
+
+  /// Emits a balanced binary δ tree over the ordered output wires.
+  /// kind: ivm:y for copyable scalars, vi:f64:fork split for f64.
+  bool emitDupTree(const std::string &Input, const NetType &T,
+                   const std::vector<std::string> &Outputs, std::size_t Begin,
+                   std::size_t End) {
+    const std::size_t N = End - Begin;
+    if (N == 0)
+      return fail("LOOM-BE-010", "dup node with zero outputs");
+    if (N == 1) {
+      // Defensive: single-output dup degrades to a wire link.
+      Out << Input << " = " << Outputs[Begin] << "\n";
+      return true;
+    }
+    const bool IsF64 = T.kind() == NetTypeKind::F64;
+    if (N == 2) {
+      if (IsF64)
+        Out << Input << " = ivm:ext:split[vi:f64:fork](" << Outputs[Begin]
+            << " " << Outputs[Begin + 1] << ")\n";
+      else
+        Out << Input << " = ivm:y(" << Outputs[Begin] << " "
+            << Outputs[Begin + 1] << ")\n";
+      return true;
+    }
+    // Balanced split: ceil(n/2) / floor(n/2) (architecture §5.5).
+    const std::size_t Left = (N + 1) / 2;
+    const std::string FL = fresh();
+    const std::string FR = fresh();
+    if (IsF64)
+      Out << Input << " = ivm:ext:split[vi:f64:fork](" << FL << " " << FR
+          << ")\n";
+    else
+      Out << Input << " = ivm:y(" << FL << " " << FR << ")\n";
+    return emitDupTree(FL, T, Outputs, Begin, Begin + Left) &&
+           emitDupTree(FR, T, Outputs, Begin + Left, End);
+  }
+
+  /// Emits one node. Returns false on clean-reject (Err set).
+  bool emitNode(const NetNode &N) {
+    auto W = [&](std::uint32_t Id) { return wireName(Id); };
+    switch (N.Kind) {
+    case NetNodeKind::Const: {
+      if (N.OutputWires.size() != 1)
+        return fail("LOOM-BE-011", "const node must have exactly 1 output");
+      const std::string OutW = W(N.OutputWires[0]);
+      switch (N.Type.kind()) {
+      case NetTypeKind::N32:
+      case NetTypeKind::Bool:
+        Out << OutW << " = ivm:n32#" << N.ConstValue << "\n";
+        return true;
+      case NetTypeKind::F32:
+        Out << OutW << " = ivm:f32#" << N.ConstValue << "\n";
+        return true;
+      case NetTypeKind::F64: {
+        // Boxed f64 literal: two n32 halves + vi:f64:from_bits merge
+        // (mirrors upstream construct_f64s, ivm/src/system.rs).
+        const std::string Lo = fresh();
+        Out << Lo << " = ivm:n32#" << N.ConstValue << "\n";
+        Out << Lo << " = ivm:ext:merge[vi:f64:from_bits](ivm:n32#"
+            << N.ConstValueHigh << " " << OutW << ")\n";
+        return true;
+      }
+      default:
+        return fail("LOOM-BE-012", "const of non-scalar type " +
+                                       N.Type.str() + " not emit table");
+      }
+    }
+    case NetNodeKind::Argument:
+      return true; // interface portal; no statement
+    case NetNodeKind::Return:
+      return true; // interface portal; no statement
+    case NetNodeKind::IOStart:
+    case NetNodeKind::IOFinish:
+      return true; // interface boundary; verified by the IO-chain walk
+    case NetNodeKind::PrimOpNode: {
+      OpMapping Map;
+      if (!mapPrimOp(N.Op, Map))
+        return fail("LOOM-BE-013", "primop " +
+                                       std::string(loom::middleend::toString(
+                                           N.Op)) +
+                                       " has no exact pinned primitive");
+      // Legacy @inet legalization ops mapped to primitive compositions.
+      if (N.Op == PrimOp::Mask8 || N.Op == PrimOp::ZeroExt8 ||
+          N.Op == PrimOp::Mask16 || N.Op == PrimOp::ZeroExt16) {
+        if (N.InputWires.size() != 1 || N.OutputWires.size() != 1)
+          return fail("LOOM-BE-011", "mask op arity mismatch");
+        const std::uint64_t Mask =
+            (N.Op == PrimOp::Mask8 || N.Op == PrimOp::ZeroExt8) ? 0xFF : 0xFFFF;
+        Out << W(N.InputWires[0])
+            << " = ivm:ext:merge[vi:n32:and](ivm:n32#" << Mask << " "
+            << W(N.OutputWires[0]) << ")\n";
+        return true;
+      }
+      if (N.Op == PrimOp::SignExt8 || N.Op == PrimOp::SignExt16) {
+        if (N.InputWires.size() != 1 || N.OutputWires.size() != 1)
+          return fail("LOOM-BE-011", "sext op arity mismatch");
+        const std::uint64_t SignBit =
+            (N.Op == PrimOp::SignExt8) ? 0x80 : 0x8000;
+        const std::string Mid = fresh();
+        Out << W(N.InputWires[0])
+            << " = ivm:ext:merge[vi:n32:xor](ivm:n32#" << SignBit << " "
+            << Mid << ")\n";
+        Out << Mid << " = ivm:ext:merge[vi:n32:sub](ivm:n32#" << SignBit
+            << " " << W(N.OutputWires[0]) << ")\n";
+        return true;
+      }
+      if (N.Op == PrimOp::BoolFromI1 || N.Op == PrimOp::I1FromBool) {
+        if (N.InputWires.size() != 1 || N.OutputWires.size() != 1)
+          return fail("LOOM-BE-011", "bool legalization op arity mismatch");
+        Out << W(N.InputWires[0]) << " = " << W(N.OutputWires[0]) << "\n";
+        return true;
+      }
+      // Arity-dispatched emission (pinned runtime arities).
+      const std::size_t NI = N.InputWires.size();
+      const std::size_t NO = N.OutputWires.size();
+      if (NI == 2 && NO == 1) {
+        // merge: pri <- first input (or second when swapped), aux0 <- other,
+        // aux1 -> output.
+        const std::string Pri =
+            Map.Swapped ? W(N.InputWires[1]) : W(N.InputWires[0]);
+        const std::string Aux =
+            Map.Swapped ? W(N.InputWires[0]) : W(N.InputWires[1]);
+        Out << Pri << " = ivm:ext:merge[" << Map.Label << "](" << Aux << " "
+            << W(N.OutputWires[0]) << ")\n";
+        return true;
+      }
+      if (NI == 1 && NO == 1) {
+        // 1-in-1-out: split form with eraser-padded second output (verified
+        // against upstream root:io:flush emission).
+        Out << W(N.InputWires[0]) << " = ivm:ext:split[" << Map.Label << "]("
+            << W(N.OutputWires[0]) << " ivm:eraser)\n";
+        return true;
+      }
+      if (NI == 1 && NO == 2) {
+        Out << W(N.InputWires[0]) << " = ivm:ext:split[" << Map.Label << "]("
+            << W(N.OutputWires[0]) << " " << W(N.OutputWires[1]) << ")\n";
+        return true;
+      }
+      return fail("LOOM-BE-011", "primop arity " + std::to_string(NI) + "in/" +
+                                     std::to_string(NO) +
+                                     "out has no pinned encoding");
+    }
+    case NetNodeKind::Dup: {
+      if (N.InputWires.size() != 1 || N.OutputWires.size() < 2)
+        return fail("LOOM-BE-010", "dup node must have 1 input and >=2 outputs");
+      if (N.Type.kind() == NetTypeKind::EffectToken)
+        return fail("LOOM-BE-010", "δ on IoToken (verifier must reject)");
+      std::vector<std::string> Outs;
+      for (std::uint32_t Ow : N.OutputWires)
+        Outs.push_back(W(Ow));
+      return emitDupTree(W(N.InputWires[0]), N.Type, Outs, 0, Outs.size());
+    }
+    case NetNodeKind::Erase: {
+      if (N.InputWires.size() != 1)
+        return fail("LOOM-BE-010", "erase node must have exactly 1 input");
+      const std::string In = W(N.InputWires[0]);
+      if (N.Type.kind() == NetTypeKind::F64)
+        Out << In
+            << " = ivm:ext:split[vi:f64:drop](ivm:eraser ivm:eraser)\n";
+      else if (N.Type.isErasable())
+        Out << In << " = ivm:eraser\n";
+      else
+        return fail("LOOM-BE-010", "ε on non-erasable type " + N.Type.str());
+      return true;
+    }
+    case NetNodeKind::IOPrintChar:
+    case NetNodeKind::IOPrintByte: {
+      if (N.InputWires.size() != 2 || N.OutputWires.size() != 1)
+        return fail("LOOM-BE-020", "io_print_* arity mismatch");
+      if (W(N.InputWires[0]) != CurIO)
+        return fail("LOOM-BE-021", "IoToken chain discontinuity at "
+                                        "io_print_* (token input is not the "
+                                        "current IO context wire)");
+      const char *Fn = N.Kind == NetNodeKind::IOPrintChar
+                           ? "root:io:print_char"
+                           : "root:io:print_byte";
+      Out << CurIO << " = ivm:ext:merge[" << Fn << "](" << W(N.InputWires[1])
+          << " " << W(N.OutputWires[0]) << ")\n";
+      CurIO = W(N.OutputWires[0]);
+      return true;
+    }
+    case NetNodeKind::IOFlush: {
+      if (N.InputWires.size() != 1 || N.OutputWires.size() != 1)
+        return fail("LOOM-BE-020", "io_flush arity mismatch");
+      if (W(N.InputWires[0]) != CurIO)
+        return fail("LOOM-BE-021", "IoToken chain discontinuity at io_flush");
+      // root:io:flush is 1-in-1-out: split form, eraser-padded (verified
+      // against upstream :root::IO::flush emission).
+      Out << CurIO << " = ivm:ext:split[root:io:flush]("
+          << W(N.OutputWires[0]) << " ivm:eraser)\n";
+      CurIO = W(N.OutputWires[0]);
+      return true;
+    }
+    case NetNodeKind::IOReadByte:
+    case NetNodeKind::IOReadChar:
+      return fail("LOOM-BE-022",
+                  "io_read_* emission not yet supported: the out-param "
+                  "(u32&) lowering is blocked at the middle-end "
+                  "RefToWirePair gap (LOOM-MID-021); see phase-3 summary "
+                  "blocked-scope record");
+    case NetNodeKind::Call: {
+      const NetFunction *Callee = M.findFunction(N.CalleeName);
+      if (!Callee)
+        return fail("LOOM-BE-030", "call to unknown callee '" +
+                                       N.CalleeName + "'");
+      if (!validNetName(N.CalleeName))
+        return fail("LOOM-BE-031", "callee name '" + N.CalleeName +
+                                       "' contains characters outside the "
+                                       "Ivy path alphabet");
+      if (N.InputWires.size() != Callee->ParamTypes.size())
+        return fail("LOOM-BE-032", "call arg count " +
+                                       std::to_string(N.InputWires.size()) +
+                                       " != callee param count " +
+                                       std::to_string(Callee->ParamTypes.size()));
+      for (const NetType &T : Callee->ParamTypes)
+        if (T.kind() == NetTypeKind::EffectToken)
+          return fail("LOOM-BE-033",
+                      "IoToken-typed call args are not yet supported "
+                      "(explicit token flow across call boundaries); see "
+                      "phase-3 summary blocked-scope record");
+      if (Callee->ReturnTypes.size() > 1)
+        return fail("LOOM-BE-034",
+                    "multi-result calls are not representable in loom-net-ir "
+                    "v1 (Call nodes carry a single output wire)");
+      if (Callee->ReturnTypes.size() == 1 && N.OutputWires.empty())
+        return fail("LOOM-BE-034", "call result wire missing");
+      if (Callee->ReturnTypes.empty() && !N.OutputWires.empty())
+        return fail("LOOM-BE-034",
+                    "void call carries a placeholder output wire (middle-end "
+                    "LOOM-MID void-call cleanup pending)");
+      for (const NetType &T : Callee->ReturnTypes)
+        if (T.kind() == NetTypeKind::EffectToken)
+          return fail("LOOM-BE-033", "IoToken-typed call results are not yet "
+                                         "supported");
+      // Mirror tree: callee interface shape with caller wires. IO-context
+      // threading depends on whether the callee (transitively) performs IO:
+      // IO-containing callees consume/produce the context (the NetIR cannot
+      // represent token wires on calls, so this is implicit); pure callees
+      // get an isolated pass-through pair so the caller's explicit token
+      // chain is undisturbed.
+      bool CalleeIO = ContainsIO && ContainsIO->count(N.CalleeName) &&
+                      ContainsIO->at(N.CalleeName);
+      std::vector<std::string> Slots;
+      std::string NextIO;
+      if (CalleeIO) {
+        NextIO = fresh();
+        Slots.push_back("ivm:x(" + CurIO + " " + NextIO + ")");
+      } else {
+        const std::string FA = fresh();
+        const std::string FB = fresh();
+        Slots.push_back("ivm:x(" + FA + " " + FB + ")");
+        Out << FA << " = " << FB << "\n"; // isolated pass-through pair
+      }
+      for (std::uint32_t ArgW : N.InputWires)
+        Slots.push_back(W(ArgW));
+      std::vector<std::string> ResultWires;
+      for (std::uint32_t RW : N.OutputWires)
+        ResultWires.push_back(W(RW));
+      Slots.push_back(buildTree(ResultWires));
+      Out << "ivm:graft[:loom:" << N.CalleeName << "] = "
+          << chainSlots(Slots) << "\n";
+      if (CalleeIO)
+        CurIO = NextIO;
+      return true;
+    }
+    case NetNodeKind::Branch:
+    case NetNodeKind::Loop:
+    case NetNodeKind::MakeAggregate:
+    case NetNodeKind::ProjectField:
+    case NetNodeKind::MakeVariant:
+    case NetNodeKind::MatchVariant:
+    case NetNodeKind::MakeUnique:
+    case NetNodeKind::DerefUnique:
+      return fail("LOOM-BE-040",
+                  std::string("node kind ") +
+                      loom::middleend::toString(N.Kind) +
+                      " has no emitter lowering yet (control-flow and "
+                      "aggregate lowering are Phase 2B blockers; see "
+                      "phase-3 summary blocked-scope record)");
+    }
+    return fail("LOOM-BE-041", "unknown node kind");
+  }
+
+  /// Validates a mangled name against the Ivy lexer's path alphabet.
+  static bool validNetName(const std::string &Name) {
+    if (Name.empty())
+      return false;
+    for (char C : Name) {
+      const bool Ok = (C >= 'a' && C <= 'z') || (C >= 'A' && C <= 'Z') ||
+                      (C >= '0' && C <= '9') || C == '_';
+      if (!Ok)
+        return false;
+    }
+    return true;
+  }
+
+  /// Emits the full net text (body first into a side buffer, then the
+  /// interface statement, so fresh-wire numbering is single-pass and
+  /// deterministic).
+  bool emit() {
+    if (!validNetName(F.QualifiedName))
+      return fail("LOOM-BE-031", "function name '" + F.QualifiedName +
+                                     "' contains characters outside the Ivy "
+                                     "path alphabet");
+    // --- Pre-scan: portals and IO boundary nodes (no fresh allocs) ---
+    const NetNode *IOStart = nullptr;
+    const NetNode *IOFinish = nullptr;
+    const NetNode *Return = nullptr;
+    std::vector<const NetNode *> Args;
+    for (const NetNode &N : F.Nodes) {
+      switch (N.Kind) {
+      case NetNodeKind::Argument: Args.push_back(&N); break;
+      case NetNodeKind::Return:
+        if (Return)
+          return fail("LOOM-BE-050", "multiple @inet.ret nodes");
+        Return = &N;
+        break;
+      case NetNodeKind::IOStart:
+        if (IOStart)
+          return fail("LOOM-BE-051", "multiple io_start nodes");
+        IOStart = &N;
+        break;
+      case NetNodeKind::IOFinish:
+        if (IOFinish)
+          return fail("LOOM-BE-051", "multiple io_finish nodes");
+        IOFinish = &N;
+        break;
+      default: break;
+      }
+    }
+    if (Args.size() != F.ParamTypes.size())
+      return fail("LOOM-BE-052", "argument node count != param type count");
+    for (const NetType &T : F.ParamTypes)
+      if (T.kind() == NetTypeKind::EffectToken)
+        return fail("LOOM-BE-033", "IoToken-typed params are not yet supported");
+    for (const NetType &T : F.ReturnTypes)
+      if (T.kind() == NetTypeKind::EffectToken)
+        return fail("LOOM-BE-033", "IoToken-typed returns are not yet supported");
+    for (const NetNode *A : Args) {
+      if (A->OutputWires.size() != 1)
+        return fail("LOOM-BE-052", "argument node must have exactly 1 output");
+      ParamWires.push_back(wireName(A->OutputWires[0]));
+    }
+    if (!F.ReturnTypes.empty()) {
+      if (!Return)
+        return fail("LOOM-BE-052", "returns declared but no @inet.ret node");
+      if (Return->InputWires.size() != F.ReturnTypes.size())
+        return fail("LOOM-BE-052", "return wire count != return type count");
+      for (std::uint32_t RW : Return->InputWires)
+        ReturnWires.push_back(wireName(RW));
+    }
+
+    // --- Single-pass body emission with IO-chain tracking ---
+    if (IOStart) {
+      if (IOStart->OutputWires.size() != 1)
+        return fail("LOOM-BE-051", "io_start must have exactly 1 output");
+      IOIn = wireName(IOStart->OutputWires[0]);
+    } else {
+      IOIn = fresh();
+    }
+    CurIO = IOIn;
+    bool SawFinish = false;
+    // Member Out accumulates BODY text during the node loop; the interface
+    // statement is prepended afterwards.
+    for (const NetNode &N : F.Nodes) {
+      if (N.Kind == NetNodeKind::IOStart) {
+        if (wireName(N.OutputWires[0]) != CurIO)
+          return fail("LOOM-BE-021", "io_start output is not the IO entry wire");
+        continue; // interface boundary; no statement
+      }
+      if (N.Kind == NetNodeKind::IOFinish) {
+        if (N.InputWires.size() != 1 || wireName(N.InputWires[0]) != CurIO)
+          return fail("LOOM-BE-021", "IoToken chain discontinuity at io_finish");
+        IOOut = wireName(N.InputWires[0]);
+        SawFinish = true;
+        continue; // interface boundary; no statement
+      }
+      if (!emitNode(N))
+        return false;
+    }
+    const std::string BodyText = Out.str();
+    Out.str("");
+    if (!SawFinish)
+      IOOut = CurIO;
+    // Validate the io_finish chain BEFORE any pass-through rewrite of IOOut
+    // (the rewrite below changes IOOut, so this check must see the original).
+    if (SawFinish && CurIO != IOOut)
+      return fail("LOOM-BE-021", "IO context advanced past io_finish");
+    std::string PassThrough;
+    if (IOOut == IOIn) {
+      // Untouched IO context (no IO ops, no calls), or io_start flowing
+      // directly to io_finish with no intervening IO ops: emit two distinct
+      // portals with an explicit pass-through link instead of the degenerate
+      // ivm:x(W W) interface shape (Watchdog F-7 — empirically benign at the
+      // pin but an undocumented shape relying on parser leniency).
+      const std::string NewOut = fresh();
+      PassThrough = IOIn + " = " + NewOut + "\n";
+      IOOut = NewOut;
+    }
+
+    // --- Interface statement, then pass-through, then body ---
+    std::vector<std::string> Slots;
+    Slots.push_back("ivm:x(" + IOIn + " " + IOOut + ")");
+    for (const std::string &P : ParamWires)
+      Slots.push_back(P);
+    Slots.push_back(buildTree(ReturnWires));
+    Out << "^ = " << chainSlots(Slots) << "\n";
+    Out << PassThrough;
+    Out << BodyText;
+    return true;
+  }
+};
+
+/// Emits the iv:main wrapper for the entry function (mirrors upstream
+/// insert_main_net). Returns false on clean-reject.
+bool emitMainWrapper(const NetModule &M, const IvyEmitterOptions &Opts,
+                     std::ostringstream &Out, std::string &Err) {
+  const NetFunction *Entry = M.findFunction(Opts.EntryFunction);
+  if (!Entry) {
+    Err = "[LOOM-BE-060] entry function '" + Opts.EntryFunction +
+          "' not found in module";
+    return false;
+  }
+  if (Entry->ParamTypes.size() != Opts.EntryArgs.size()) {
+    Err = "[LOOM-BE-061] entry arg count " +
+          std::to_string(Opts.EntryArgs.size()) + " != param count " +
+          std::to_string(Entry->ParamTypes.size());
+    return false;
+  }
+  for (const NetType &T : Entry->ParamTypes)
+    if (T.kind() == NetTypeKind::EffectToken) {
+      Err = "[LOOM-BE-062] entry function has IoToken-typed params (not "
+            "supported)";
+      return false;
+    }
+  for (const NetType &T : Entry->ReturnTypes)
+    if (T.kind() == NetTypeKind::EffectToken) {
+      Err = "[LOOM-BE-062] entry function has IoToken-typed returns (not "
+            "supported)";
+      return false;
+    }
+
+  // Portal wires of the entry net must match what the net emitter used.
+  // Re-derive them exactly as NetEmitter does: Argument output wires in
+  // node order, Return input wires, io_start output / io_finish input.
+  const NetNode *IOStart = nullptr;
+  const NetNode *IOFinish = nullptr;
+  const NetNode *Return = nullptr;
+  std::vector<const NetNode *> Args;
+  for (const NetNode &N : Entry->Nodes) {
+    switch (N.Kind) {
+    case NetNodeKind::Argument: Args.push_back(&N); break;
+    case NetNodeKind::Return: Return = &N; break;
+    case NetNodeKind::IOStart: IOStart = &N; break;
+    case NetNodeKind::IOFinish: IOFinish = &N; break;
+    default: break;
+    }
+  }
+  // The wrapper does not need the entry's IO portal names: it supplies its
+  // own wires (fA/fB) at the IO-pair slot; annihilation routes them to the
+  // entry's portals. It DOES need the param portal count and returns shape,
+  // which come from the signature.
+
+  std::uint32_t Fresh = 0;
+  auto FreshW = [&]() { return "m" + std::to_string(Fresh++); };
+
+  const std::string FA = FreshW();
+  const std::string FB = FreshW();
+
+  // Mirror slots: IO pair, entry args (as constant trees), returns mirror.
+  std::vector<std::string> Slots;
+  std::ostringstream Prologue; // in-iv:main statements materializing args
+  Slots.push_back("ivm:x(" + FA + " " + FB + ")");
+  for (std::size_t I = 0; I < Entry->ParamTypes.size(); ++I) {
+    const NetType &T = Entry->ParamTypes[I];
+    const std::uint64_t V = Opts.EntryArgs[I];
+    switch (T.kind()) {
+    case NetTypeKind::N32: {
+      // Watchdog F-9: range-check against the param width. An out-of-range
+      // value would violate the zero-extended storage invariant at the
+      // boundary (narrow params would silently carry garbage high bits;
+      // >u32 values panic the IVM encoder loudly). Reject, never mask.
+      const std::uint32_t W = T.bitWidth();
+      if (W == 0 || W > 32 || V >= (1ULL << W)) {
+        Err = "[LOOM-BE-065] entry arg " + std::to_string(I) + " value " +
+              std::to_string(V) + " out of range for param width " +
+              std::to_string(W);
+        return false;
+      }
+      Slots.push_back("ivm:n32#" + std::to_string(V));
+      break;
+    }
+    case NetTypeKind::Bool:
+      if (V > 1) {
+        Err = "[LOOM-BE-065] entry arg " + std::to_string(I) + " value " +
+              std::to_string(V) + " out of range for bool (expected 0/1)";
+        return false;
+      }
+      Slots.push_back("ivm:n32#" + std::to_string(V));
+      break;
+    case NetTypeKind::F32:
+      if (V > 0xFFFFFFFFULL) {
+        Err = "[LOOM-BE-065] entry arg " + std::to_string(I) +
+              " f32 bit pattern out of 32-bit range";
+        return false;
+      }
+      Slots.push_back("ivm:f32#" + std::to_string(V));
+      break;
+    case NetTypeKind::F64: {
+      // Stage B bounded item LOOM-BE-014 (feasibility map class (a)): f64
+      // entry args. The wrapper materializes the boxed f64 from its 64-bit
+      // IEEE pattern with the same from_bits(lo, hi) merge tree the
+      // Const-F64 emission uses (mirrors upstream construct_f64s,
+      // ivm/src/system.rs; order verified differentially). Any 64-bit
+      // pattern is a valid f64, so no range check applies (unlike narrow
+      // n32 params, which must stay zero-extended).
+      const std::string LoW = FreshW();
+      const std::string ArgW = FreshW();
+      Prologue << "  " << LoW << " = ivm:n32#" << (V & 0xFFFFFFFFULL) << "\n";
+      Prologue << "  " << LoW << " = ivm:ext:merge[vi:f64:from_bits](ivm:n32#"
+               << (V >> 32) << " " << ArgW << ")\n";
+      Slots.push_back(ArgW);
+      break;
+    }
+    default:
+      Err = "[LOOM-BE-063] entry param of non-scalar type " + T.str();
+      return false;
+    }
+  }
+  // Returns mirror: fresh wires in the entry's returns-tree shape, each
+  // linked to a type-correct erasure (the IVM has no return-value channel;
+  // documented vertical-slice limitation LOOM-BE-064).
+  std::vector<std::string> RetMirrorWires;
+  std::vector<std::pair<std::string, NetType>> RetErasures;
+  for (const NetType &T : Entry->ReturnTypes) {
+    const std::string W = FreshW();
+    RetMirrorWires.push_back(W);
+    RetErasures.push_back({W, T});
+  }
+  Slots.push_back(NetEmitter::buildTree(RetMirrorWires));
+
+  Out << "iv:main {\n";
+  Out << "  ^ = ivm:x(" << FA << " " << FB << ")\n";
+  Out << Prologue.str();
+  Out << "  ivm:graft[:loom:" << Opts.EntryFunction
+      << "] = " << NetEmitter::chainSlots(Slots) << "\n";
+  for (const auto &[W, T] : RetErasures) {
+    if (T.kind() == NetTypeKind::F64)
+      Out << "  " << W
+          << " = ivm:ext:split[vi:f64:drop](ivm:eraser ivm:eraser)\n";
+    else if (T.isErasable())
+      Out << "  " << W << " = ivm:eraser\n";
+    else {
+      Err = "[LOOM-BE-064] entry return of non-erasable type " + T.str() +
+            " cannot be discarded at the iv:main boundary";
+      return false;
+    }
+  }
+  Out << "}\n";
+  return true;
+}
+
+} // namespace
+
+IvyEmitterResult emitIvyModule(const NetModule &M,
+                               const IvyEmitterOptions &Opts) {
+  IvyEmitterResult R;
+  if (M.Functions.empty()) {
+    R.Error = "[LOOM-BE-070] empty module";
+    return R;
+  }
+  if (!Opts.EntryFunction.empty() &&
+      !NetEmitter::validNetName(Opts.EntryFunction)) {
+    R.Error = "[LOOM-BE-031] entry function name '" + Opts.EntryFunction +
+              "' contains characters outside the Ivy path alphabet";
+    return R;
+  }
+
+  // Deterministic function order: sorted by qualified name.
+  std::vector<const NetFunction *> Funcs;
+  for (const NetFunction &F : M.Functions)
+    Funcs.push_back(&F);
+  std::sort(Funcs.begin(), Funcs.end(),
+            [](const NetFunction *A, const NetFunction *B) {
+              return A->QualifiedName < B->QualifiedName;
+            });
+
+  // Transitive "contains IO" fixpoint: a function contains IO if it has an
+  // IO node or calls a function that contains IO. Drives the implicit
+  // IO-context threading at call sites (see NetEmitter::emitNode).
+  std::map<std::string, bool> ContainsIO;
+  for (const NetFunction *F : Funcs) {
+    bool Direct = false;
+    for (const NetNode &N : F->Nodes) {
+      switch (N.Kind) {
+      case NetNodeKind::IOStart:
+      case NetNodeKind::IOPrintChar:
+      case NetNodeKind::IOPrintByte:
+      case NetNodeKind::IOFlush:
+      case NetNodeKind::IOReadByte:
+      case NetNodeKind::IOReadChar:
+      case NetNodeKind::IOFinish:
+        Direct = true;
+        break;
+      default:
+        break;
+      }
+      if (Direct)
+        break;
+    }
+    ContainsIO[F->QualifiedName] = Direct;
+  }
+  bool Changed = true;
+  while (Changed) {
+    Changed = false;
+    for (const NetFunction *F : Funcs) {
+      if (ContainsIO[F->QualifiedName])
+        continue;
+      for (const NetNode &N : F->Nodes) {
+        if (N.Kind == NetNodeKind::Call && ContainsIO.count(N.CalleeName) &&
+            ContainsIO[N.CalleeName]) {
+          ContainsIO[F->QualifiedName] = true;
+          Changed = true;
+          break;
+        }
+      }
+    }
+  }
+
+  std::ostringstream Out;
+  if (!Opts.EntryFunction.empty()) {
+    std::string Err;
+    if (!emitMainWrapper(M, Opts, Out, Err)) {
+      R.Error = Err;
+      return R;
+    }
+    Out << "\n";
+  }
+
+  for (const NetFunction *F : Funcs) {
+    NetEmitter E(*F, M, ContainsIO);
+    std::ostringstream Body;
+    // NetEmitter writes into its own stream; swap to indent-free text.
+    if (!E.emit()) {
+      R.Error = E.Err;
+      return R;
+    }
+    Out << ":loom:" << F->QualifiedName << " {\n";
+    std::string Text = E.Out.str();
+    // Indent body lines by two spaces for readability (deterministic).
+    std::istringstream Lines(Text);
+    std::string Line;
+    while (std::getline(Lines, Line))
+      Out << "  " << Line << "\n";
+    Out << "}\n\n";
+  }
+
+  R.Success = true;
+  R.Ivy = Out.str();
+  return R;
+}
+
+} // namespace loom::backend

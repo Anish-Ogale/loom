@@ -1,0 +1,368 @@
+# Phase 3 evidence summary — Sequential Ivy/IVM vertical slice
+
+> **Status: DRAFT pending user acceptance (2026-12-27).** Phase 3 Stage B is
+> implemented and executed-verified but **uncommitted and unaccepted**; this
+> record becomes "accepted" only when the user reviews the uncommitted diff
+> and creates the personal commit. Raw logs referenced below live in
+> gitignored `artifacts/phase-3/` (host-local, OD-2).
+>
+> **Scope honesty note:** this record documents a **working vertical slice**
+> for the straight-line scalar subset, not the full Phase 3 roadmap scope.
+> Every clean-reject carries a concrete technical blocker recorded in
+> §Blocked scope below; nothing is silently labeled "v1".
+
+- **Base commit:** `2ef39b5ff3b138eada33ecf88bd14e35d3834842` (user commit
+  `2ef39b5` "Phase 1: C++20 frontend, public headers, and closeout";
+  HEAD unchanged, zero commits created by agents, index clean).
+- **Operating mode:** combined Phase 2B + Phase 3 single checkpoint
+  (user-authorized 2026-12-27: "dont commit rn, i approve all. Make decisions
+  on your own, do not report back till phase 3 is fully finished"). The
+  user-approved uncommitted Phase 2A work served as the foundation.
+- **Toolchain:** Clang/LLVM 23.1.5; cargo/rustc 1.93.0-nightly; ccache 4.14.1;
+  `flock` link semaphore via `scripts/build.sh`; host libstdc++ 16
+  (libc++ untested, R2-8c carried from Phase 1).
+- **Pinned upstream:** `VineLang/vine` @ `cf0c325834d5bf4c8d43aa36f7fb76faf2496988`
+  (verified in-clone by `git rev-parse HEAD` at preflight and again by the
+  harness before every corpus run). Checkout location:
+  `artifacts/phase-0/T-002/vine` (gitignored, host-local). `ivm` and the
+  `vine` compiler rebuilt this session with
+  `cargo build -p vine-cli --no-default-features --bin ivm` and
+  `cargo build -p vine-cli --bin vine` (CARGO_TARGET_DIR=
+  `artifacts/phase-0/T-002/target`).
+
+## Delivered (all uncommitted)
+
+### New files — `src/backend/`
+
+| File | Role |
+|---|---|
+| `IvyEmitter.h` / `IvyEmitter.cpp` | Deterministic NetIR → Ivy text emitter for the pinned commit. Pure C++20 (no LLVM). Emits `:loom:<mangled>` global nets with right-nested `ivm:x` interface trees over `[IO pair, params..., returns]`; binary primops as `ivm:ext:merge`, 1-in-1-out as `ivm:ext:split` with eraser padding, 1-in-2-out as `ivm:ext:split`; δ as balanced binary `ivm:y` trees (f64: `vi:f64:fork` splits); ε as `ivm:eraser` (f64: `vi:f64:drop` split); IO ops as pinned `root:io:*` calls strictly ordered by the token chain; calls as `ivm:graft` + interface-mirror trees; `iv:main` wrapper mirroring upstream `insert_main_net`. Clean-rejects (LOOM-BE-NNN) everything outside the verified subset — never mis-emits. |
+| `ivy_emitter_main.cpp` | CLI `loom-ivy-emitter <file.netir> -o <out.iv> [--entry <mangled>] [--entry-args v1,v2,...]`. Exit 0=emitted, 1=clean-reject, 2=usage/parse. |
+
+### New files — `tests/ir_lowering/phase3/` and `scripts/`
+
+| File | Role |
+|---|---|
+| `arith.cpp`, `bitwise_narrow.cpp`, `casts_float.cpp`, `calls.cpp`, `io_chain.cpp` | Differential test programs: param-ful (non-foldable) straight-line demos printing computed results via `inet::io_*`. Cover: u32/i32 wrap arithmetic, checked div/rem, swapped-operand comparisons, bitwise/shift ops, narrow-width (u8/i8/u16/i16) wrap/mask/sign-extension, casts and float conversions, f32/f64 arithmetic, **f64 multi-use (boxed-f64 δ via `vi:f64:fork`)**, call chains, multi-use params (δ trees), multi-step I/O ordering with computed values. |
+| `manifest.json` | Entry line + native/ivy argument pairs per test. |
+| `scripts/run_phase3_corpus.py` | Differential harness: emit_ir → middleend driver → netir-verify → emitter (×2, byte-identical required) → pinned IVM ×2 (identical stdout, exit 0, **balanced Allocated/Freed parsed from IVM stats**) → native clang++ -O3 reference (generated main `#include`s the test file) → **byte-for-byte stdout comparison**. Verifies the vine pin before running. |
+
+### Modified files
+
+| File | Change |
+|---|---|
+| `CMakeLists.txt` | Added `loom-backend` (pure C++20) and `loom-ivy-emitter` targets. |
+| `src/middleend/NetIR.h/.cpp` | New PrimOps (bitwise/shifts, swapped cmps, f32 bit conversions, float conversions); fixed `N32Neq` label `vi:n32:neq`→`vi:n32:ne` (pinned runtime registers `vi:n32:ne`; the old label would panic at IVM encode time). |
+| `src/middleend/MiddleEndPipeline.cpp` | Phase 2B: multi-BB clean-reject (LOOM-MID-079, soundness); exact shift/bitwise lowerings; swapped-operand comparisons; cast legalization chains (GetWireFor); narrow binop/cmp legalization chains; void-call placeholder output-wire fix. |
+| `src/middleend/NetIRVerifier.cpp` | PrimOp arity table replaced with the exact pinned-runtime arities (1-in-1-out, 1-in-2-out, 2-in-1-out) + output-arity check (LOOM-VER-115/116). |
+
+## Verification (executed 2026-12-27; raw logs in `artifacts/phase-3/final/` and `artifacts/phase-2b/final/`)
+
+| Check | Result | Raw log |
+|---|---|---|
+| `scripts/build.sh build-w1` | exit 0 (flock + ccache) | `artifacts/phase-2b/final/build.log` |
+| `ctest` (build-w1) | **10/10 passed**, exit 0 | `artifacts/phase-2b/final/ctest.log` |
+| Phase 2 corpus (`run_phase2_corpus.py`) | **13 PASS / 16 clean-reject / 0 crashes** (29 total); all PASS deterministic. Up from 11/18 at Phase 2A close: `pure_functions` and `templates_concepts` newly pass via the new exact lowerings. All 16 rejections carry concrete LOOM-MID diagnostics (28× MID-021 + 9× MID-011 raw pointers; 5× MID-079 multi-BB; 2× MID-020 memcpy; 1× MID-010 i64). | `artifacts/phase-2b/final/corpus.log` |
+| Phase 3 differential corpus (`run_phase3_corpus.py`) | **5/5 PASS, exit 0**: every test's IVM stdout is **byte-identical to native clang++ -O3**, IVM exit 0, Allocated == Freed (parsed from IVM stats), emitter output byte-identical across runs, IVM stdout identical across runs, vine pin verified before running. | `artifacts/phase-3/final/corpus.log`, `artifacts/phase-3/final/results.json` |
+| Original corpus IO files through emitter + IVM | `io_ordering` → stdout `Hi!` exit 0 balanced; `io_start_unevaluated` → `A` exit 0; `io_effect_summary` → `A` exit 0 (IO root inside a callee, threaded implicitly through the caller's call interface). | `artifacts/phase-3/emit/*.iv` |
+| Pinned parser check | Every executed `.iv` was parsed by the pinned upstream Ivy parser as a precondition of `ivm run` (the runner parses before executing); no parse failures across all runs. | (implicit in every IVM log) |
+| Git hygiene | HEAD=`2ef39b5` unchanged; `git diff --cached` empty; no `git add -N` residue; `git worktree list` clean (main checkout only); zero commits created by agents. | this record + `git status` output in session |
+
+### Differential results detail (native clang++ -O3 vs Loom/IVM, byte-exact)
+
+| Test | Coverage | stdout (bytes) |
+|---|---|---|
+| `arith.cpp` | u32 add/sub/mul/div/rem wrap edges (a=0xFFFFFFFF), i32 add/div, unsigned+signed gt/ge/lt/eq | `01 00 fd ff fe ff ff ff 01 fc ff fe ff 01 00 00 00` |
+| `bitwise_narrow.cpp` | and/or/xor/shl/lshr/ashr, u8 wrap (200+200), i8 sext, u16 zext, trunc round trips | `0f 0d ef cf e0 c2 78 6f 6f 5e 9b 57 90 58 9c ff 64 01` |
+| `casts_float.cpp` | uint↔float conversions, f32 arith, f64 literal+arith, **f64 multi-use (fork)**, f64→u32, f32→f64→f32 | `00 00 00 40 2a 00 04 06 bd 00 02` |
+| `calls.cpp` | 3-level call chains, multi-use params across calls (δ trees), 2-param helpers | `53 00 49 00 34 00` |
+| `io_chain.cpp` | computed print_char/print_byte values, mid-chain flush, ordering | `41 44 08 c9 0a` ("AD\x08\xc9\n") |
+
+## Emission contract (verified against the pinned upstream)
+
+The emitter's patterns were derived from the pinned sources
+(`ivm/src/system.rs`, `ivm/src/program.rs`, `ivm/src/runtime/interact.rs`,
+`ivm/src/host/runner.rs`, `ivm/src/host/ext/common.rs`,
+`util/src/arithmetic.rs`, `vine/src/backend.rs` `vi_to_ivm`,
+`vine/src/components/emitter.rs` `insert_main_net`) and cross-checked against
+Ivy text emitted by the pinned Vine compiler itself for reference programs
+(`artifacts/phase-3/vine-ref/*.iv`): arithmetic, if-expressions, f64
+fork/drop, io.flush. Key facts relied on:
+
+- `ivm:x`/`ivm:y` are the two symmetric interaction combinators (labels 0/1);
+  same-label principal ports annihilate and route aux wires pairwise — this
+  is the call/interface mechanism. `vi:dup`→`ivm.y`, `vi:ref/tuple/fn`→`ivm.x`
+  upstream.
+- Extrinsic arities at the pin: 2-in-1-out → `ivm:ext:merge[fn](in2 out)`
+  (pri←in1); 1-in-2-out → `ivm:ext:split[fn](o1 o2)`; 1-in-1-out →
+  `ivm:ext:split[fn](out ivm:eraser)`; 1-in-0-out →
+  `ivm:ext:split[fn](ivm:eraser ivm:eraser)` (all four verified against
+  upstream-emitted nets: `vi:n32:add`, `vi:f64:fork`, `root:io:flush`,
+  `vi:f64:drop`).
+- The runtime boots `iv:main` by linking its graft to a fresh `ivm:x` node
+  whose aux0 carries the IO extrinsic value and aux1 is the result root;
+  the root must hold an IO value at normal form (`flags.no_io` otherwise).
+- Boxed f64 is non-COPY at the pin: δ must use `vi:f64:fork`, ε must use
+  `vi:f64:drop`; `ivm:eraser` on f64 sets the `ext_erase` error flag.
+- Copyable n32/f32 extrinsic values are duplicated by the runtime copy rule
+  when they meet any combinator principal port; `ivm:y` trees make δ
+  explicit and deterministic per architecture §5.5.
+
+## Decisions recorded (minor spec-preserving choices, with rationale)
+
+1. **Zero-extended storage invariant for narrow integers.** scalar-mapping
+   §4's letter says "signed types sign-extended"; the implementation stores
+   all sub-32-bit integers **zero-extended** and sign-extends at signed
+   consumption points (sext chains). Rationale: LLVM integer types carry no
+   signedness and the side table covers only parameter types, so
+   sign-extended storage is not IR-determined for SSA values; the
+   zero-extended invariant is fully determined at IR level. Observable
+   semantics are identical (every consumption point legalizes explicitly);
+   **differential-tested** against clang++ -O3 (`bitwise_narrow.cpp`).
+   **Flagged for user review** as a possible spec-clarification item.
+2. **Implicit IO-pair threading.** Every emitted function interface starts
+   with an IO pair slot `ivm:x(io_in io_out)`; `io_start`'s output wire is
+   the io_in portal, `io_finish`'s input wire is the io_out portal. Calls to
+   (transitively) IO-containing callees thread the context implicitly (the
+   NetIR has no token wires on Call nodes); calls to pure callees receive an
+   isolated pass-through pair so the explicit token chain is undisturbed.
+   Rationale: the runtime provides exactly one IO value at `iv:main`; the
+   NetIR models token flow only within functions.
+3. **Entry convention.** No corpus file defines `main`; the emitter takes
+   `--entry <mangled>` + `--entry-args` (constants supplied at the wrapper's
+   param slots). Param-ful entries keep bodies non-foldable under curated
+   -O3, which is what makes the differential tests exercise real lowering
+   rather than constant-folded husks.
+4. **Return values erased at the `iv:main` boundary** (type-correct
+   erasure). The IVM has no return-value channel; process exit codes are not
+   propagated (LOOM-BE-064). Differential comparison therefore covers stdout
+   + successful normal form + memory balance, not exit codes.
+5. **Balanced binary δ trees** (ceil/floor splits per architecture §5.5)
+   emitted directly by the IvyEmitter from the NetIR's n-ary dup nodes —
+   resolving kickoff Stage A item 5 in favor of documenting n-ary δ in the
+   NetIR + mandating balanced expansion in the emitter (this document is
+   that documentation; docs/01_ARCHITECTURE.md §5.5 already specifies the
+   balanced tree).
+6. **Multi-basic-block CFGs clean-rejected (LOOM-MID-079)** rather than
+   mislowered. The Phase 2A flat dataflow lowering wires every instruction
+   as if straight-line; multi-BB functions would be silently miscompiled
+   (latent wrong-code found during Phase 2B review: `core_scalars`/`enums`
+   had multi-BB pre-cleanup IR that only passed because -O3 folded them).
+   The rejection converts latent wrong-code into an honest, documented
+   blocker. No previously-passing file is affected (all 13 passing files are
+   single-BB post-cleanup).
+
+## Blocked scope (clean-rejects with concrete technical blockers — escalated, not silent)
+
+| Blocked construct | Diagnostic | Concrete blocker | Recommended resolution |
+|---|---|---|---|
+| Multi-BB control flow: if/else, loops, switch, early returns, `&&`/`||`, recursion, ternary | LOOM-MID-079 (middle-end), LOOM-BE-040 (emitter) | Region structuring to guarded branch nets not yet implemented; the flat lowering cannot soundly represent CFGs. Emission pattern designed and recorded: `ivm:ext:merge[ivm:branch](ivm:branch[:else,:then] ctx)` with arm sub-nets as global nets — only the selected arm's graft enters the net (verified semantics in `ivm/src/host/ext/common.rs`). | Phase 2B follow-up ticket: region structuring + phi lowering with path-sensitive ownership (architecture §5.5), then emitter arm-net generation. |
+| `select` | LOOM-MID-077 | Safe selects need either a Select node kind in the net IR schema or arm sub-net construction in the middle-end — both schema-level changes. | Design review; then emitter arm nets (pattern identical to branches). |
+| Surviving `T&`/`const T&` params (references_exclusive, references_readonly, alias_disjoint_fields, member_functions, io_read_ops) | LOOM-MID-011/021 | Full IR-level RefToWirePair (architecture §5.3 steps 1–3) not implemented; references survive cleanup as `ptr` across noinline/opaque boundaries. | Phase 2B follow-up: IR-level wire-pair transformation + out-param legalization for `io_read_*` (also unblocks the emitter's LOOM-BE-022). |
+| Aggregates: struct/array/variant/unique_ptr/tree (std_array, variants_nested, unique_ptr_ops, recursive_tree, tree_conveniences, scope_exit, aggregates-with-pointers) | LOOM-MID-011/020/021 | SROA leaves raw pointers / `llvm.memcpy` / residual structs; aggregate net construction (MakeAggregate etc.) not wired. | Phase 2B follow-up: memcpy scalarization + aggregate lowering, or narrowly-scoped rewrites. |
+| `range_for` | LOOM-MID-020/021 | Raw-pointer `__begin`/`__end` + memcpy survive cleanup (the T-304 finding); no general raw-pointer loophole permitted. | Narrowly bounded iterator rewrite ticket (kickoff Stage A item 3). |
+| `i64`/`u64` (loops_ownership) | LOOM-MID-010 | Approved scalar mapping rejects native 64-bit; software-pair support is a Phase 4 decision (scalar-mapping §5). | None in Phase 3; keep rejected. |
+| `llvm.fmuladd.*` (fused FP multiply-add) | LOOM-MID-027 | No exact pinned primitive (`vi:f64:*` has no fma; separate mul+add rounds differently), and spec §2 item 5 forbids strengthening FP assumptions without a spec change. | Spec change: add `-ffp-contract=off` to the mandated clang flags (emit_ir.py), or approve an fma legalization with its own semantics + tests. |
+| Unordered/ONE fcmp predicates, f64 bitcasts, ptr casts | LOOM-MID-071/078 | No exact single-primitive lowering (NaN semantics / i64 requirement). | Keep rejected; document if ever needed. |
+| Emitter-level: IoToken params/returns/call-args (LOOM-BE-033), multi-result calls (LOOM-BE-034), io_read_* (LOOM-BE-022), exit-code propagation (LOOM-BE-064), names outside the Ivy path alphabet (LOOM-BE-031) | LOOM-BE-NNN | Each records its specific gap (explicit token flow across boundaries needs the RefToWirePair work; NetIR v1 Call nodes carry one output wire at the middle-end production level; out-params blocked upstream; no IVM return channel; lexer alphabet). f64 entry args (LOOM-BE-014) were in this list until resolved in Stage B 2026-12-28 — see the Stage B addendum below. | Follow-ups as listed; each is a bounded ticket. |
+
+## Known limitations (honest record)
+
+- **Vertical slice, not full Phase 3 scope.** The roadmap's Phase 3 row
+  mentions dead-branch differentials and the full type/control-flow corpus;
+  those remain blocked as recorded above. What is delivered and verified:
+  straight-line scalar programs with calls, δ/ε, f64 fork/drop, narrow-width
+  legalization, casts/conversions, and ordered I/O — running byte-exactly
+  against native clang++ -O3 on the pinned IVM.
+- **libc++ untested (R2-8c)** — carried from Phase 1; all evidence is
+  libstdc++ 16.
+- **Exit codes not propagated** (LOOM-BE-064); differential compares stdout
+  + normal form + memory balance.
+- **`third_party/vine` submodule promotion still pending** (deferred from
+  Phase 0; kickoff instructed not to run `git submodule add` under the
+  no-commit rule). Phases 3–4 currently depend on the gitignored
+  `artifacts/phase-0/T-002/vine` checkout — **user action required**: promote
+  the pinned checkout to `third_party/vine` (submodule or vendored pin) and
+  record it, per docs/evidence/phase-0/toolchain-and-pins.md §2.
+- **Phase 4 scope not touched**: no parallel workers, no benchmarks, no
+  speedup claims (PD-1 preserved throughout; emitted Ivy uses only pinned
+  IVM built-ins).
+- Optimization opportunities noticed but NOT implemented (logged for future
+  review per kickoff §6): redundant `ivm:y`/`ivm:eraser` pairs around
+  single-use values, mask-after-mask folding in narrow chains,
+  constant-folding of const-operand primops at emission time. Recorded here
+  as the proposal note; no `artifacts/proposals/` file was written this
+  session.
+
+## Watchdog
+
+No separate reviewer subagent was spawned this session (the user instructed
+autonomous execution with a single final report). Self-review performed
+against the `review` skill checklist before this record was written: diff
+read end-to-end, no debug leftovers, no stray files, all claims above backed
+by executed commands whose logs are cited. **A fresh combined-diff Watchdog
+audit by the reviewer role remains outstanding** and is requested as part of
+the user's Phase 2B+3 review.
+
+---
+
+## Stage A Watchdog closeout addendum (2026-12-28, Stage A/B/C kickoff session)
+
+A fresh reviewer-role Watchdog audit (round 1) was executed on the combined
+uncommitted diff. Verdict: **FAIL** — 1 critical, 1 high, 2 medium, 8 low
+findings (full report: `artifacts/orchestration/reviews/stageA-watchdog-round1.md`).
+All findings were fixed and re-verified; round 2 re-audit results are recorded
+in `artifacts/orchestration/reviews/`.
+
+### Findings and fixes
+
+| ID | Sev | Finding | Fix |
+|---|---|---|---|
+| F-1 | **CRITICAL** | Silent wrong-code: `LegalizeCast` SExt returned the full 32-bit sign-extended value for narrow destinations (sext i8→i16); `GetWireFor` merely retyped the wire, violating the zero-extended storage invariant. Reviewer's adversarial repro: Loom/IVM `9c ff 00 00 f9 ff 9d ff` vs native `9c ff 00 00 f9 0f 9d ff`. | Mask the sext result to the destination width when WD<32 (`MiddleEndPipeline.cpp`, SExt case), mirroring the FPToSI narrow-destination mask. Repro re-run post-fix: **byte-identical**, balanced 784/784 (`artifacts/phase-3/stageA-fixes/repro2/`). |
+| F-2 | **HIGH** | No differential coverage for narrow signed consumption chains (no narrow signed cmp, no negative i16, ashr high bits unobservable; instcombine had folded the observing consumptions in `bitwise_narrow.cpp`). | New differential test `tests/ir_lowering/phase3/signed_narrow.cpp`: F-1 regression pattern (sext i8→i16 across a noinline boundary, full 4-byte prints), negative i8/i16 params, narrow `icmp slt/sge i16` (confirmed present post-cleanup), narrow `ashr i16` (deferred narrow binop path), signed sdiv/srem with negative operands, 32-bit ashr with all 4 bytes printed. **Probe finding (honest coverage note):** post-cleanup IR never contains narrow `sdiv`/`srem` instructions from C++ source — instcombine keeps division at i32 on sext'd operands (probe evidence: `artifacts/phase-3/stageA-fixes/probe*.cpp` + driver `--dump-post-cleanup-ir` output), so the deferred narrow-sdiv/srem chain is currently unreachable from source; signed division is exercised via the LegalizeCast SExt chain + `vi:i32:div/rem`. Also discovered: bool-in-integer-arithmetic lowers to `select` post-instcombine (clean-rejected MID-077) — comparison results are printed via plain zext instead. |
+| F-3 | MEDIUM | f64 ε (`vi:f64:drop`) claimed but never executed end-to-end (zero `drop` in any emitted .iv). | New differential test `tests/ir_lowering/phase3/f64_drop.cpp`: zero-use f64 param inside a noinline callee (in-function Erase → drop) + f64 entry return (wrapper drop). Both drop paths now appear in the emitted .iv and execute byte-exact with balanced memory. |
+| F-4 | MEDIUM | Single-IO-root check (LOOM-MID-040) analyzed reachability from one arbitrarily-chosen entry (module-order dependent; corpus files have no `main`) and counted caller functions, not call sites. | `runSingleIORootCheck` rewritten: every defined function is analyzed as a potential entry; distinct evaluated io_start **call sites** are counted; recursion check (MID-042) retained. (MID-041 subsumed by site counting.) Phase 2 corpus unchanged: 13 PASS / 16 clean-reject. |
+| F-5 | LOW | Stale evidence artifact `artifacts/phase-3/emit/pure_functions.iv` (pre-Decision-#2 emission). | All four `artifacts/phase-3/emit/*.iv` regenerated with the current binary; byte-identical to the reviewer's independent re-emissions; IVM re-runs verified (Hi!/A/A, rc=0, balanced). |
+| F-6 | LOW | Harness pin check covered the vine checkout, not the IVM binary. | `scripts/run_phase3_corpus.py` now verifies an IVM provenance stamp (`ivm.provenance.json`: vine_head + ivm_sha256 recorded at build time); IVM rebuilt from the pinned checkout and stamped this session. Rebuild/restamp command documented in the script docstring. |
+| F-7 | LOW | Degenerate `ivm:x(W W)` interface shape when io_start flows directly to io_finish (empirically benign at the pin, undocumented). | Emitter now emits an explicit pass-through link whenever IOOut == IOIn (both the untouched-context and direct-start-to-finish cases); the io_finish chain validation was reordered to run before the rewrite. |
+| F-8 | LOW | `isInLoomPublicHeader` used substring matching (`contains("include/inet/")`) — a user path merely containing that substring would be exempted from checks. | Component-exact trailing-path match (`<dir>/include/inet/{core,tree,intrinsics}.hpp`) using debug-info directory + filename. |
+| F-9 | LOW | `--entry-args` values emitted without range checks against param width. | `emitMainWrapper` rejects out-of-range entry args (LOOM-BE-065): n32 params checked against bit width, bool against 0/1, f32 bits against 32 bits. Never masks silently. |
+| F-10 | LOW | Dropped diagnostic + silent operand skip in `GetWireFor` (Constant type-check failure); ConstantExpr operands would materialize as const-0. | Diagnostic now pushed with location and `LegalizationFailed` set; non-ConstantInt/ConstantFP constants clean-reject (LOOM-MID-082). |
+| F-11 | LOW | Single-BB self-loop (`br label %bb`) bypassed LOOM-MID-079 and produced a `Branch` node the verifier accepted. | Phase A clean-rejects all branch/switch terminators (LOOM-MID-079); verifier gained `checkSupportedNodeKinds` (LOOM-VER-120) rejecting Branch/Loop/aggregate node kinds in v1 net IR. (LLVM 23.1 note: `BranchInst` is deprecated — split into `UncondBrInst`/`CondBrInst`; opcode checks used instead.) |
+| F-12 | LOW | Roadmap Phase 2 note cited the stale 11/29 corpus figure. | Dated supersession note added in `docs/02_ROADMAP.md`. |
+
+### Scout corrections to this summary (Stage B feasibility map)
+
+`artifacts/orchestration/reviews/stageB-feasibility-map.md` records: (1) BE-034
+"Call nodes carry one output wire" is a middle-end production limit, not a
+schema/format limit (schema says N inputs, M outputs); (2) f64 bitcasts do not
+require i64 at the pin (`vi:f64:to_bits` returns (u32,u32)) — the blocker is the
+approved mapping's i64 rejection; (3) the RefToWirePair "realized during
+LinearizeSSA" comment was inaccurate (fixed in source); (4) implicit IO-pair
+threading (decision #2) tensions with architecture §6 inv. 4 / spec §6.3's
+explicit-token letter and is recorded only here, not in the architecture doc.
+
+### Post-fix verification (all executed 2026-12-28; logs in `artifacts/phase-3/stageA-fixes/`)
+
+| Check | Result | Log |
+|---|---|---|
+| `scripts/build.sh build-w1` | exit 0, **0 warnings/errors** | `stageA-fixes/build2.log` |
+| ctest | 10/10 passed | `stageA-fixes/verify2.log` |
+| F-1 adversarial repro (reviewer's `sext_repro.cpp`) | **byte-identical** to native clang++ -O3, balanced 784/784 | `stageA-fixes/repro2/` |
+| Phase 2 corpus | 13 PASS / 16 clean-reject / 0 crashes (unchanged) | `stageA-fixes/verify2.log` |
+| Phase 3 differential corpus | **7/7 PASS** (5 original + `signed_narrow.cpp` + `f64_drop.cpp`), byte-exact vs native, balanced, deterministic, pin + IVM provenance verified | `stageA-fixes/phase3c/` |
+| `artifacts/phase-3/emit/*.iv` regenerated | 4/4 match reviewer re-emissions; IVM rc=0 balanced | this addendum |
+
+The phase-3 corpus coverage claims in the "Differential results detail" table
+above are superseded by the 7-test corpus; `signed_narrow.cpp` stdout
+`9c ff 00 00 f9 0f 9d ff 85 ff 01 00 af 26 fe ff` includes the exact byte
+(`0f`) that the F-1 bug corrupted.
+
+---
+
+## Stage A rounds 2/2b + Stage B addendum (2026-12-28, same kickoff session)
+
+### Watchdog round 2 (independent re-audit, own executions) — verdict PASS
+
+Report: `artifacts/orchestration/reviews/stageA-watchdog-round2.md`. All twelve
+round-1 fixes re-verified empirically by the auditor (including its own
+adversarial sext/narrow differential suite, all byte-identical to native).
+New findings, none critical/high:
+
+| ID | Sev | Finding | Disposition |
+|---|---|---|---|
+| N-3 | MEDIUM | `loom-middleend-driver` SIGSEGV on degenerate hand-crafted single-BB self-loop .ll, inside upstream LLVM 23.1.5 SimplifyCFG during curated cleanup (no pre-cleanup validation); spec §8.2 concern; not reachable from clang-emitted source | **Fixed**: Step 0 `runDegenerateCFGCheck` (LOOM-MID-083) scans for self-referential blocks BEFORE cleanup and clean-rejects. All 5 crash shapes now rc=1 clean-reject, no artifact. Targeted mitigation for the demonstrated crash class (documented in-code); real-source infinite loops now reject pre-cleanup (MID-083) instead of post-cleanup (MID-079) — same reject outcome. |
+| N-1 | LOW | Middle-end header exemption still matches any `<dir>/include/inet/{core,tree,intrinsics}.hpp` (weaker than the frontend's canonical-prefix convention) | Known limitation, documented. Mitigations verified by auditor: Phase 1 driver diagnoses the same poison (canonical matching); called poison fails loudly at LOOM-BE-030; no wrong-code possible. |
+| N-2 | LOW | MID-040 counts static sites, not dynamic executions: one io_start site called twice (non-recursive) passes all checks | Known limitation, documented. Runtime-benign under implicit IO threading (auditor verified end-to-end); spec-letter gap vs §6.3 item 3 — needs a dynamic-analysis design decision, not a patch. |
+| N-4 | LOW | Verifier does not cross-check node `InputWires` against wire `Consumer` annotations | Known limitation (pre-existing hardening gap); the emitter re-derives from node inputs and catches semantic errors loudly (BE-021). |
+| N-5 | LOW | No ctest fixture for the new LOOM-VER-120 rule | **Fixed**: Test 16 added to `netir_verifier_test.cpp` (Branch-node fixture must reject with LOOM-VER-120; auditor confirmed the fixture genuinely regress-protects the rule). |
+| N-6 | cosmetic | ROADMAP Phase 3 row still said "5/5" | **Fixed**: row updated to 7/7 (later 8/8, see Stage B below). |
+
+### Watchdog round 2b (focused re-review of N-3/N-5/N-6 fixes) — verdict PASS
+
+Report: `artifacts/orchestration/reviews/stageA-watchdog-round2b.md`. All five
+crash shapes clean-reject (LOOM-MID-083, rc=1, no artifact); the auditor ran an
+extensive over-rejection hunt (do-while(false), dead loops, cleanup-eliminated
+loops positive control, hand-crafted 2-block cycles) and found **no
+pass→reject regression**; phase-2 per-file sets AND diagnostic census identical
+(28×MID-021, 9×MID-011, 5×MID-079, 2×MID-020, 1×MID-010); phase-3 7/7.
+
+### Stage B — bounded item executed: LOOM-BE-014 (f64 entry args)
+
+The Stage B feasibility map (`artifacts/orchestration/reviews/stageB-feasibility-map.md`)
+classified the remaining Phase 2B/3 scope into (a) bounded, (b) architecture-decision,
+(c) user-spec-decision, (d) impossible-under-pin. Exactly one item was cleanly
+executable this session without an architecture or spec decision:
+
+- **LOOM-BE-014 f64 entry args — IMPLEMENTED.** `emitMainWrapper` now
+  materializes a boxed f64 entry arg from its 64-bit IEEE pattern via a
+  `vi:f64:from_bits(lo, hi)` merge tree (same pattern as Const-F64 emission;
+  mirrors upstream `construct_f64s`). New differential test
+  `tests/ir_lowering/phase3/f64_args.cpp` (multi-use f64 entry arg → fork δ on
+  an entry arg + f64→u32 conversion). Phase 3 corpus is now **8/8 PASS**.
+- **Watchdog round 3 (focused re-review of BE-014) — verdict PASS.**
+  Report: `artifacts/orchestration/reviews/stageA-watchdog-round3.md`.
+  Auditor verified the from_bits port order against the pinned runtime source
+  (`ivm/src/system.rs` construct_f64s, `util/src/arithmetic.rs` registration)
+  and ran **14/14 adversarial f64-entry-arg differentials byte-identical to
+  native** (sign bit, nonzero low half proving lo placement, denormal, -0.0,
+  NaN variants, ±inf, multi-arg slot ordering, f64 arg + f64 return together,
+  wire linearity), plus zero regression on all 7 pre-existing wrappers
+  (byte-identical emissions) and full 64-bit hex CLI parsing.
+- **R3-1 (LOW, found in round 3) — FIXED.** `ivy_emitter_main.cpp` never
+  checked `strtoull`'s errno, so >64-bit entry args were silently clamped to
+  ULLONG_MAX — loud for n32/bool/f32 params (LOOM-BE-065) but silent for f64
+  params (any 64-bit pattern valid by design). Fix: `errno == ERANGE` now
+  exits rc=2 with "out of 64-bit range". Verified: clamp probes fail rc=2,
+  boundary 0xFFFFFFFFFFFFFFFF emits rc=0, corpus 8/8, ctest 10/10.
+  Round-3b confirm: see `artifacts/orchestration/reviews/stageA-watchdog-round3.md`.
+
+### Stage B remainder — escalated per kickoff hard blockers (not silently deferred)
+
+- **(b) architecture-decision** (designs absent from docs/): control-flow
+  region structuring + phi + select (LOOM-MID-079/077; est. 800-1500+ lines;
+  the `ivm:branch` guarded-branch pattern appears in no doc), full IR-level
+  RefToWirePair (LOOM-MID-011/021; architecture §2/§5.2 pointer-reject ordering
+  contradicts §5.3), aggregates/unique_ptr/variant/array (LOOM-MID-011/020/021),
+  range_for, io_read_* (LOOM-BE-022), IoToken params/returns/call-args
+  (LOOM-BE-033; implicit IO threading — decision #2 — tensions with
+  architecture §6 inv. 4 / spec §6.3 explicit-token letter), multi-result calls
+  (LOOM-BE-034 middle-end production limit). Each needs a design-review ticket
+  with user approval before implementation.
+- **(c) user spec decisions required**: fmuladd → mandated `-ffp-contract=off`
+  flag change (LOOM-MID-027; no fma primitive exists at the pin); i64/u64
+  software-pair support (LOOM-MID-010; scalar-mapping §5 "only if separately
+  approved"); the zero-extended storage letter vs scalar-mapping §4 (decision
+  #1, carried); f64 bitcasts (blocked on the i64 mapping decision — the pin
+  HAS `vi:f64:to_bits` returning (u32,u32)).
+- **(d) impossible under the pin / PD-1**: exit-code propagation (LOOM-BE-064;
+  no IVM return channel), exact fma, pointer casts, native i64.
+- **(a) bounded items not executed this session** (ready tickets with
+  estimates): LOOM-BE-031 name-alphabet relaxation (~20-40 lines; needs an
+  escaping policy for LLVM suffix names), unordered/ONE fcmp De Morgan chains
+  (LOOM-MID-071; needs differential validation), LOOM-BE-034 emitter delta
+  alone (end-to-end blocked on the (b) items).
+
+### Stage C — Phase 4 assessment (entry gate not met; exploratory evidence only)
+
+The roadmap Phase 4 entry gate requires user acceptance of the Phase 3 review
+(pending — this handoff). Exploratory evidence only, **not** Phase 4
+completion: parallel smoke `artifacts/phase-3/stageA-fixes/parallel-smoke.log`
+— the then-7-test corpus byte-identical stdout at IVM workers 0/1/2/4, rc=0,
+balanced memory at every worker count. Not done (Phase 4 scope, blocked on the
+entry gate and on Stage B (b) items for a meaningful corpus): benchmarks,
+frozen idiomatic-Vine baseline equivalence review, curated-cleanup ablations,
+sanitizer stress matrix, pre-registered claim rules.
+
+### Final verification state (2026-12-28, all executed; logs cited)
+
+| Check | Result | Log |
+|---|---|---|
+| `scripts/build.sh build-w1` | exit 0, 0 warnings | `artifacts/phase-3/stageA-fixes/build5.log` |
+| ctest | 10/10 passed (incl. new Test 16) | verify logs + auditor re-runs |
+| Phase 2 corpus | 13 PASS / 16 clean-reject / 0 crashes; per-file sets + diagnostic census identical across all post-fix runs | `artifacts/phase-3/stageB-f64args/phase2/`, auditor round-2b re-runs |
+| Phase 3 differential corpus | **8/8 PASS, exit 0** — byte-exact vs native clang++ -O3, IVM rc=0, Allocated==Freed, emitter+IVM determinism, vine pin + IVM provenance verified before every run | `artifacts/phase-3/stageB-final/`, `artifacts/phase-3/stageB-f64args/` |
+| F-1 adversarial repro | byte-identical post-fix, balanced 784/784 | `artifacts/phase-3/stageA-fixes/repro2/` |
+| N-3 crash shapes | 5/5 clean-reject LOOM-MID-083, rc=1, no artifact | auditor round-2b probes |
+| R3-1 clamp probes | out-of-range args rc=2; max u64 rc=0 | this addendum + auditor round-3b |
+| Git hygiene | HEAD `2ef39b5` unchanged; index clean; single worktree; zero commits by agents | verified repeatedly incl. by auditors |

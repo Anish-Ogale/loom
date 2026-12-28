@@ -1,0 +1,194 @@
+//===- netir_roundtrip_test.cpp - NetIR serialization round-trip test ----===//
+//
+// Loom Phase 2, gate ticket T-401 (2026-12-25).
+// Verifies: (1) NetType classification (copyable/erasable/linear-only),
+// (2) serialize->parse->serialize round-trip is byte-identical,
+// (3) parser rejects malformed input with a clean error (no crash).
+//
+// Exit 0 = all checks pass. Exit 1 = failure (message on stderr).
+//
+//===----------------------------------------------------------------------===//
+
+#include "NetIR.h"
+
+#include <cassert>
+#include <iostream>
+#include <string>
+
+using namespace loom::middleend;
+
+#define CHECK(cond)                                                        \
+  do {                                                                     \
+    if (!(cond)) {                                                         \
+      std::cerr << "FAIL: " << #cond << " (line " << __LINE__ << ")\n";   \
+      return 1;                                                            \
+    }                                                                      \
+  } while (0)
+
+int main() {
+  // --- NetType classification ---
+  NetType I32 = NetType::n32(32, true);
+  NetType U32 = NetType::n32(32, false);
+  NetType I8 = NetType::n32(8, true);
+  NetType F64 = NetType::f64();
+  NetType Bool = NetType::boolean();
+  NetType Tok = NetType::effectToken();
+  NetType Ptr = NetType::uniquePtr(I32);
+  NetType Agg = NetType::aggregate({I32, F64});
+  NetType AggLinear = NetType::aggregate({I32, Tok});
+
+  CHECK(I32.isCopyable() && I32.isErasable() && !I32.isLinearOnly());
+  CHECK(F64.isCopyable() && F64.isErasable()); // copyable-via-primitive
+  CHECK(Bool.isCopyable() && Bool.isErasable());
+  CHECK(!Tok.isCopyable() && !Tok.isErasable() && Tok.isLinearOnly());
+  CHECK(!Ptr.isCopyable() && Ptr.isErasable() && Ptr.isLinearOnly());
+  CHECK(Agg.isCopyable() && Agg.isErasable());
+  CHECK(!AggLinear.isCopyable() && !AggLinear.isErasable());
+
+  // --- Type string round-trip ---
+  CHECK(I32.str() == "i32");
+  CHECK(U32.str() == "u32");
+  CHECK(I8.str() == "i8");
+  CHECK(F64.str() == "f64");
+  CHECK(Bool.str() == "bool");
+  CHECK(Tok.str() == "IoToken");
+  CHECK(Ptr.str() == "unique_ptr<i32>");
+  CHECK(Agg.str() == "{i32,f64}");
+
+  // --- PrimOp labels ---
+  PrimOp Op;
+  CHECK(parsePrimOp("vi:n32:add", Op) && Op == PrimOp::N32Add);
+  CHECK(parsePrimOp("vi:f64:fork", Op) == false); // not a PrimOp; it's a node tag
+  CHECK(parsePrimOp("vi:f64:add", Op) && Op == PrimOp::F64Add);
+  CHECK(std::string(toString(PrimOp::N32Add)) == "vi:n32:add");
+
+  // --- Node kind labels ---
+  NetNodeKind K;
+  CHECK(parseNodeKind("@inet.dup", K) && K == NetNodeKind::Dup);
+  CHECK(parseNodeKind("@inet.erase", K) && K == NetNodeKind::Erase);
+  CHECK(parseNodeKind("@inet.io_start", K) && K == NetNodeKind::IOStart);
+  CHECK(!parseNodeKind("@inet.bogus", K));
+
+  // --- Build a small module and round-trip it ---
+  NetModule M;
+  NetFunction F;
+  F.QualifiedName = "main";
+  F.EffectSummary = "effectful";
+  F.Loc = {"test.cpp", 1, 1};
+  F.ParamTypes = {};
+  F.ReturnTypes = {NetType::n32(32, false)};
+
+  // node 0: io_start -> IoToken
+  NetNode N0;
+  N0.Id = 0;
+  N0.Kind = NetNodeKind::IOStart;
+  N0.Type = NetType::effectToken();
+  N0.OutputWires = {0};
+  N0.Loc = {"test.cpp", 2, 3};
+  F.Nodes.push_back(N0);
+
+  // node 1: io_print_char(token, char) -> IoToken
+  NetNode N1;
+  N1.Id = 1;
+  N1.Kind = NetNodeKind::IOPrintChar;
+  N1.Type = NetType::effectToken();
+  N1.InputWires = {0, 1};
+  N1.OutputWires = {2};
+  N1.Loc = {"test.cpp", 3, 3};
+  F.Nodes.push_back(N1);
+
+  // node 2: const u32 72 ('H')
+  NetNode N2;
+  N2.Id = 2;
+  N2.Kind = NetNodeKind::Const;
+  N2.Type = NetType::n32(32, false);
+  N2.OutputWires = {1};
+  N2.Loc = {"test.cpp", 3, 20};
+  F.Nodes.push_back(N2);
+
+  // node 3: io_finish(token)
+  NetNode N3;
+  N3.Id = 3;
+  N3.Kind = NetNodeKind::IOFinish;
+  N3.Type = NetType::effectToken();
+  N3.InputWires = {2};
+  N3.Loc = {"test.cpp", 4, 3};
+  F.Nodes.push_back(N3);
+
+  // node 4: const u32 42 (return value)
+  NetNode N4;
+  N4.Id = 4;
+  N4.Kind = NetNodeKind::Const;
+  N4.Type = NetType::n32(32, false);
+  N4.OutputWires = {3};
+  N4.Loc = {"test.cpp", 5, 10};
+  F.Nodes.push_back(N4);
+
+  // node 5: return
+  NetNode N5;
+  N5.Id = 5;
+  N5.Kind = NetNodeKind::Return;
+  N5.Type = NetType::n32(32, false);
+  N5.InputWires = {3};
+  N5.Loc = {"test.cpp", 5, 3};
+  F.Nodes.push_back(N5);
+
+  // wires
+  NetWire W0;
+  W0.Id = 0;
+  W0.Type = NetType::effectToken();
+  W0.Producer = {0, 0};
+  W0.Consumer = {1, 0};
+  F.Wires.push_back(W0);
+
+  NetWire W1;
+  W1.Id = 1;
+  W1.Type = NetType::n32(32, false);
+  W1.Producer = {2, 0};
+  W1.Consumer = {1, 1};
+  F.Wires.push_back(W1);
+
+  NetWire W2;
+  W2.Id = 2;
+  W2.Type = NetType::effectToken();
+  W2.Producer = {1, 0};
+  W2.Consumer = {3, 0};
+  F.Wires.push_back(W2);
+
+  NetWire W3;
+  W3.Id = 3;
+  W3.Type = NetType::n32(32, false);
+  W3.Producer = {4, 0};
+  W3.Consumer = {5, 0};
+  F.Wires.push_back(W3);
+
+  M.Functions.push_back(F);
+
+  // --- Round-trip ---
+  std::string S1 = M.serialize();
+  NetModule M2;
+  std::string Err;
+  CHECK(NetModule::parse(S1, M2, Err));
+  std::string S2 = M2.serialize();
+  CHECK(S1 == S2);
+
+  // --- Parser rejects malformed input cleanly ---
+  NetModule M3;
+  CHECK(!NetModule::parse("loom-net-ir v2\n", M3, Err));
+  CHECK(!NetModule::parse("loom-net-ir v1\nfunction \"x\" \"-\" effect \"pure\"\n",
+                          M3, Err)); // missing end
+  CHECK(!NetModule::parse("loom-net-ir v1\nbogus record\n", M3, Err));
+  CHECK(!NetModule::parse("loom-net-ir v1\nfunction \"x\" \"-\" effect \"pure\"\n"
+                          "  node 0 @inet.bogus : i32 in [] out [] loc \"-\"\n"
+                          "end\n",
+                          M3, Err)); // unknown node kind
+
+  // --- Dup/Erase type rules encoded in the type system ---
+  // f64 dup is allowed (copyable via vi:f64:fork); IoToken dup is not.
+  CHECK(NetType::f64().isCopyable());
+  CHECK(!NetType::effectToken().isCopyable());
+  CHECK(!NetType::effectToken().isErasable());
+
+  std::cout << "netir_roundtrip_test: ALL PASS\n";
+  return 0;
+}

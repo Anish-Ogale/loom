@@ -1,0 +1,533 @@
+//===- NetIRVerifier.cpp - Independent linear net IR verifier ------------===//
+//
+// Loom Phase 2, ticket T-404 (Lane C, 2026-12-25). See NetIRVerifier.h.
+//
+// This verifier is DELIBERATELY decoupled from LinearizeSSA: it re-parses
+// the serialized net IR text and independently checks every invariant. It
+// shares only the NetIR.h data model (types, node kinds, wire structure) —
+// zero lowering logic.
+//
+//===----------------------------------------------------------------------===//
+
+#include "NetIRVerifier.h"
+
+#include <functional>
+#include <map>
+#include <set>
+#include <sstream>
+
+namespace loom::middleend {
+
+std::string VerifierDiagnostic::str() const {
+  std::string S = "[" + Code + "] " + Message;
+  if (!Context.empty())
+    S += " (" + Context + ")";
+  return S;
+}
+
+namespace {
+
+struct Verifier {
+  VerifierResult Result;
+
+  void error(const std::string &Code, const std::string &Msg,
+             const std::string &Ctx = "") {
+    Result.Diags.push_back({Code, Msg, Ctx});
+  }
+
+  // --- Rule: every wire connects exactly two valid ports (arch §6.1) ---
+  void checkWires(const NetFunction &F) {
+    std::set<std::uint32_t> NodeIds;
+    for (const NetNode &N : F.Nodes)
+      NodeIds.insert(N.Id);
+
+    std::map<std::uint32_t, int> WireEndpointCount;
+    for (const NetWire &W : F.Wires) {
+      // Producer must reference a valid node.
+      if (!NodeIds.count(W.Producer.NodeId)) {
+        error("LOOM-VER-001",
+              "wire " + std::to_string(W.Id) + " producer references "
+              "nonexistent node " + std::to_string(W.Producer.NodeId),
+              F.QualifiedName);
+      }
+      // Consumer must reference a valid node (or be a free port).
+      if (W.Consumer.NodeId != UINT32_MAX &&
+          !NodeIds.count(W.Consumer.NodeId)) {
+        error("LOOM-VER-002",
+              "wire " + std::to_string(W.Id) + " consumer references "
+              "nonexistent node " + std::to_string(W.Consumer.NodeId),
+              F.QualifiedName);
+      }
+      // Each wire must have exactly one producer and one consumer.
+      WireEndpointCount[W.Id] += 2;
+    }
+
+    // Check for duplicate wire ids.
+    std::set<std::uint32_t> SeenWireIds;
+    for (const NetWire &W : F.Wires) {
+      if (!SeenWireIds.insert(W.Id).second) {
+        error("LOOM-VER-003",
+              "duplicate wire id " + std::to_string(W.Id),
+              F.QualifiedName);
+      }
+    }
+
+    // Check for duplicate node ids.
+    std::set<std::uint32_t> SeenNodeIds;
+    for (const NetNode &N : F.Nodes) {
+      if (!SeenNodeIds.insert(N.Id).second) {
+        error("LOOM-VER-004",
+              "duplicate node id " + std::to_string(N.Id),
+              F.QualifiedName);
+      }
+    }
+  }
+
+  // --- Rule: every non-free port has exactly one wire endpoint ---
+  void checkPortLinearity(const NetFunction &F) {
+    // Count how many times each (node, port) appears as a consumer.
+    std::map<std::pair<std::uint32_t, std::uint32_t>, int> ConsumerCount;
+    std::map<std::pair<std::uint32_t, std::uint32_t>, int> ProducerCount;
+
+    for (const NetWire &W : F.Wires) {
+      ProducerCount[{W.Producer.NodeId, W.Producer.PortIndex}]++;
+      if (W.Consumer.NodeId != UINT32_MAX)
+        ConsumerCount[{W.Consumer.NodeId, W.Consumer.PortIndex}]++;
+    }
+
+    // Each producer port must have exactly one wire.
+    for (const auto &[Port, Count] : ProducerCount) {
+      if (Count > 1) {
+        error("LOOM-VER-010",
+              "producer port " + std::to_string(Port.first) + ":" +
+              std::to_string(Port.second) + " has " +
+              std::to_string(Count) + " wires (must be exactly 1)",
+              F.QualifiedName);
+      }
+    }
+
+    // Each consumer port must have exactly one wire (linearity).
+    for (const auto &[Port, Count] : ConsumerCount) {
+      if (Count > 1) {
+        error("LOOM-VER-011",
+              "consumer port " + std::to_string(Port.first) + ":" +
+              std::to_string(Port.second) + " has " +
+              std::to_string(Count) + " wires (linearity violation: must "
+              "be exactly 1)",
+              F.QualifiedName);
+      }
+    }
+  }
+
+  // --- Rule: δ only on copyable types; ε only on erasable types ---
+  void checkDupEraseTypes(const NetFunction &F) {
+    for (const NetNode &N : F.Nodes) {
+      if (N.Kind == NetNodeKind::Dup) {
+        if (!N.Type.isCopyable()) {
+          error("LOOM-VER-020",
+                "@inet.dup on non-copyable (linear-only) type " +
+                N.Type.str() + " (spec §4.2.5: never insert δ for "
+                "linear-only types)",
+                F.QualifiedName + " node " + std::to_string(N.Id));
+        }
+        if (N.Type.kind() == NetTypeKind::EffectToken) {
+          error("LOOM-VER-021",
+                "@inet.dup on IoToken effect token (AIR-IOTOK-002: "
+                "non-duplicable)",
+                F.QualifiedName + " node " + std::to_string(N.Id));
+        }
+        // δ must have exactly 1 input and >=2 outputs.
+        if (N.InputWires.size() != 1) {
+          error("LOOM-VER-022",
+                "@inet.dup must have exactly 1 input wire, has " +
+                std::to_string(N.InputWires.size()),
+                F.QualifiedName + " node " + std::to_string(N.Id));
+        }
+        if (N.OutputWires.size() < 2) {
+          error("LOOM-VER-023",
+                "@inet.dup must have >=2 output wires, has " +
+                std::to_string(N.OutputWires.size()),
+                F.QualifiedName + " node " + std::to_string(N.Id));
+        }
+      }
+      if (N.Kind == NetNodeKind::Erase) {
+        if (!N.Type.isErasable()) {
+          error("LOOM-VER-024",
+                "@inet.erase on non-erasable type " + N.Type.str() +
+                " (spec §4.2.6)",
+                F.QualifiedName + " node " + std::to_string(N.Id));
+        }
+        if (N.Type.kind() == NetTypeKind::EffectToken) {
+          error("LOOM-VER-025",
+                "@inet.erase on IoToken effect token (AIR-IOTOK-003: "
+                "non-erasable; zero-use IoToken is a diagnostic, not an "
+                "erase)",
+                F.QualifiedName + " node " + std::to_string(N.Id));
+        }
+        // ε must have exactly 1 input and 0 outputs.
+        if (N.InputWires.size() != 1) {
+          error("LOOM-VER-026",
+                "@inet.erase must have exactly 1 input wire, has " +
+                std::to_string(N.InputWires.size()),
+                F.QualifiedName + " node " + std::to_string(N.Id));
+        }
+        if (!N.OutputWires.empty()) {
+          error("LOOM-VER-027",
+                "@inet.erase must have 0 output wires, has " +
+                std::to_string(N.OutputWires.size()),
+                F.QualifiedName + " node " + std::to_string(N.Id));
+        }
+      }
+    }
+  }
+
+  // --- Rule: no zero-use non-erasable values (spec §4.2.6) ---
+  void checkZeroUseValues(const NetFunction &F) {
+    // Count uses of each node's output wires.
+    std::map<std::uint32_t, int> OutputWireUseCount;
+    for (const NetNode &N : F.Nodes) {
+      for (std::uint32_t Wid : N.InputWires)
+        OutputWireUseCount[Wid]++;
+    }
+    // Also count wire-level consumers.
+    for (const NetWire &W : F.Wires) {
+      if (W.Consumer.NodeId != UINT32_MAX)
+        OutputWireUseCount[W.Id]++;
+    }
+
+    for (const NetNode &N : F.Nodes) {
+      if (N.Kind == NetNodeKind::Erase || N.Kind == NetNodeKind::Return ||
+          N.Kind == NetNodeKind::IOFinish)
+        continue; // consumers, not producers
+      if (N.OutputWires.empty())
+        continue;
+      for (std::uint32_t Wid : N.OutputWires) {
+        int Uses = OutputWireUseCount[Wid];
+        if (Uses == 0 && !N.Type.isErasable()) {
+          error("LOOM-VER-030",
+                "zero-use non-erasable value of type " + N.Type.str() +
+                " (spec §4.2.6: must be consumed or returned, never "
+                "silently dropped)",
+                F.QualifiedName + " node " + std::to_string(N.Id));
+        }
+      }
+    }
+  }
+
+  // --- Rule: IoToken wires are strictly ordered and singular ---
+  void checkIoTokenLinearity(const NetFunction &F) {
+    int IOStartCount = 0;
+    int IOFinishCount = 0;
+    for (const NetNode &N : F.Nodes) {
+      if (N.Kind == NetNodeKind::IOStart)
+        ++IOStartCount;
+      if (N.Kind == NetNodeKind::IOFinish)
+        ++IOFinishCount;
+      // IoToken-typed nodes must not be Dup or Erase (checked above).
+      if (N.Type.kind() == NetTypeKind::EffectToken &&
+          N.Kind != NetNodeKind::IOStart &&
+          N.Kind != NetNodeKind::IOPrintChar &&
+          N.Kind != NetNodeKind::IOPrintByte &&
+          N.Kind != NetNodeKind::IOFlush &&
+          N.Kind != NetNodeKind::IOReadByte &&
+          N.Kind != NetNodeKind::IOReadChar &&
+          N.Kind != NetNodeKind::IOFinish &&
+          N.Kind != NetNodeKind::Argument &&
+          N.Kind != NetNodeKind::Call) {
+        error("LOOM-VER-040",
+              "IoToken-typed node with unexpected kind " +
+              std::string(toString(N.Kind)),
+              F.QualifiedName + " node " + std::to_string(N.Id));
+      }
+    }
+    // Per-function: at most one io_start (spec §6.3 item 3, Phase 1
+    // LOOM-EFF-005). The dynamic cross-function check is the
+    // SingleIORootCheck's job; this verifier checks the net IR
+    // representation is consistent.
+    if (IOStartCount > 1) {
+      error("LOOM-VER-041",
+            "multiple @inet.io_start nodes in one function (" +
+            std::to_string(IOStartCount) + ") — single entry-token rule "
+            "(spec §6.3 item 3)",
+            F.QualifiedName);
+    }
+  }
+
+  // --- Rule: allowed scalar widths only (arch §5.2) ---
+  void checkScalarWidths(const NetFunction &F) {
+    std::function<void(const NetType &, const std::string &)> CheckType =
+        [&](const NetType &T, const std::string &Ctx) {
+      if (T.kind() == NetTypeKind::N32) {
+        std::uint32_t W = T.bitWidth();
+        if (W != 8 && W != 16 && W != 32) {
+          error("LOOM-VER-050",
+                "unapproved integer width " + std::to_string(W) +
+                " (approved: 8/16/32; u64/i64/i128/odd rejected per "
+                "AIR-SCALAR-002/003/004)",
+                Ctx);
+        }
+      }
+      // Recursively check aggregate/variant fields.
+      for (const NetType &F2 : T.fields())
+        CheckType(F2, Ctx);
+      if (T.pointee())
+        CheckType(*T.pointee(), Ctx);
+    };
+    for (const NetType &T : F.ParamTypes)
+      CheckType(T, F.QualifiedName + " param");
+    for (const NetType &T : F.ReturnTypes)
+      CheckType(T, F.QualifiedName + " return");
+    for (const NetNode &N : F.Nodes)
+      CheckType(N.Type, F.QualifiedName + " node " + std::to_string(N.Id));
+    for (const NetWire &W : F.Wires)
+      CheckType(W.Type, F.QualifiedName + " wire " + std::to_string(W.Id));
+  }
+
+  // --- Rule: every Return defines every output wire (arch §5.3) ---
+  void checkReturnDefinesOutputs(const NetFunction &F) {
+    bool HasReturn = false;
+    for (const NetNode &N : F.Nodes) {
+      if (N.Kind == NetNodeKind::Return) {
+        HasReturn = true;
+        // Return must have exactly as many inputs as the function has
+        // return types.
+        if (N.InputWires.size() != F.ReturnTypes.size() &&
+            !F.ReturnTypes.empty()) {
+          error("LOOM-VER-060",
+                "@inet.ret has " + std::to_string(N.InputWires.size()) +
+                " inputs but function declares " +
+                std::to_string(F.ReturnTypes.size()) +
+                " return types (architecture §5.3: every normal return "
+                "defines every output)",
+                F.QualifiedName + " node " + std::to_string(N.Id));
+        }
+      }
+    }
+    if (!F.ReturnTypes.empty() && !HasReturn) {
+      error("LOOM-VER-061",
+            "function declares " + std::to_string(F.ReturnTypes.size()) +
+            " return types but has no @inet.ret node",
+            F.QualifiedName);
+    }
+  }
+
+  // --- F-B FIX: const-value range checks and node shape validation ---
+  void checkConstValues(const NetFunction &F) {
+    for (const NetNode &N : F.Nodes) {
+      if (N.Kind == NetNodeKind::Const) {
+        // Const nodes must have 0 inputs and exactly 1 output.
+        if (!N.InputWires.empty()) {
+          error("LOOM-VER-110",
+                "@inet.const must have 0 input wires, has " +
+                std::to_string(N.InputWires.size()),
+                F.QualifiedName + " node " + std::to_string(N.Id));
+        }
+        if (N.OutputWires.size() != 1) {
+          error("LOOM-VER-111",
+                "@inet.const must have exactly 1 output wire, has " +
+                std::to_string(N.OutputWires.size()),
+                F.QualifiedName + " node " + std::to_string(N.Id));
+        }
+        // ConstValue must fit within the type's bit width.
+        if (N.Type.kind() == NetTypeKind::N32) {
+          std::uint32_t W = N.Type.bitWidth();
+          if (W < 64) {
+            std::uint64_t MaxVal = (W == 32) ? 0xFFFFFFFFULL
+                                             : ((1ULL << W) - 1);
+            if (N.ConstValue > MaxVal) {
+              error("LOOM-VER-112",
+                    "const value " + std::to_string(N.ConstValue) +
+                    " exceeds type width u" + std::to_string(W) +
+                    " (max " + std::to_string(MaxVal) + ")",
+                    F.QualifiedName + " node " + std::to_string(N.Id));
+            }
+          }
+        }
+        if (N.Type.kind() == NetTypeKind::F32 && N.ConstValueHigh != 0) {
+          error("LOOM-VER-113",
+                "f32 const must not have valuehi (high bits)",
+                F.QualifiedName + " node " + std::to_string(N.Id));
+        }
+      } else {
+        // Non-Const nodes must not carry a const value.
+        // (The parser accepts "value" on any node; the verifier rejects it.
+        // We detect this via ConstValue != 0 on non-Const nodes.)
+        if (N.ConstValue != 0 || N.ConstValueHigh != 0) {
+          error("LOOM-VER-114",
+                "non-const node kind " + std::string(toString(N.Kind)) +
+                " carries a const value (value keyword only valid on "
+                "@inet.const)",
+                F.QualifiedName + " node " + std::to_string(N.Id));
+        }
+      }
+
+      // F-B + Phase 2B: PrimOp arity check against the pinned runtime
+      // (VineLang/vine @ cf0c325, util/src/arithmetic.rs + ivm/src/host/
+      // ext/common.rs). Each op has an exact (inputs, outputs) arity;
+      // 1-in-1-out ops emit as ivm:ext:split with an eraser-padded second
+      // output, 1-in-2-out as ivm:ext:split, 2-in-1-out as ivm:ext:merge.
+      if (N.Kind == NetNodeKind::PrimOpNode) {
+        auto Arity = [](PrimOp Op) -> std::pair<unsigned, unsigned> {
+          switch (Op) {
+          // 1 in, 2 out
+          case PrimOp::F64ToBits: return {1, 2};
+          // 1 in, 1 out
+          case PrimOp::Mask8:
+          case PrimOp::Mask16:
+          case PrimOp::SignExt8:
+          case PrimOp::SignExt16:
+          case PrimOp::ZeroExt8:
+          case PrimOp::ZeroExt16:
+          case PrimOp::BoolFromI1:
+          case PrimOp::I1FromBool:
+          case PrimOp::F32ToBits:
+          case PrimOp::F32FromBits:
+          case PrimOp::F32ToF64:
+          case PrimOp::F64ToF32:
+          case PrimOp::F32ToN32:
+          case PrimOp::F32ToI32:
+          case PrimOp::F64ToN32:
+          case PrimOp::F64ToI32:
+          case PrimOp::N32ToF32:
+          case PrimOp::I32ToF32:
+          case PrimOp::N32ToF64:
+          case PrimOp::I32ToF64:
+            return {1, 1};
+          // 2 in, 1 out (everything else: arithmetic, comparisons incl.
+          // swapped-operand gt/ge, bitwise, shifts, f64:from_bits)
+          default: return {2, 1};
+          }
+        };
+        const auto [WantIn, WantOut] = Arity(N.Op);
+        if (N.InputWires.size() != WantIn) {
+          error("LOOM-VER-115",
+                "primop " + std::string(toString(N.Op)) + " must have exactly " +
+                    std::to_string(WantIn) + " inputs, has " +
+                    std::to_string(N.InputWires.size()),
+                F.QualifiedName + " node " + std::to_string(N.Id));
+        }
+        if (N.OutputWires.size() != WantOut) {
+          error("LOOM-VER-116",
+                "primop " + std::string(toString(N.Op)) + " must have exactly " +
+                    std::to_string(WantOut) + " outputs, has " +
+                    std::to_string(N.OutputWires.size()),
+                F.QualifiedName + " node " + std::to_string(N.Id));
+        }
+      }
+    }
+  }
+
+  // --- Rule: deterministic canonical serialization ---
+  void checkDeterminism(const NetModule &M) {
+    // Re-serialize and compare. If parse(serialize(m)) != serialize(m),
+    // the serialization is not canonical.
+    std::string S1 = M.serialize();
+    NetModule M2;
+    std::string Err;
+    if (!NetModule::parse(S1, M2, Err)) {
+      error("LOOM-VER-070",
+            "canonical serialization failed to re-parse: " + Err,
+            "module");
+      return;
+    }
+    std::string S2 = M2.serialize();
+    if (S1 != S2) {
+      error("LOOM-VER-071",
+            "serialization is not canonical: serialize(parse(s)) != s",
+            "module");
+    }
+  }
+
+  // --- Rule: only node kinds the v1 lowering can represent (Watchdog
+  // F-11 defense-in-depth: the middle-end clean-rejects control flow and
+  // aggregates before net construction, so these kinds must never appear
+  // in verified v1 net IR; the emitter rejects them only later) ---
+  void checkSupportedNodeKinds(const NetFunction &F) {
+    for (const NetNode &N : F.Nodes) {
+      switch (N.Kind) {
+      case NetNodeKind::Branch:
+      case NetNodeKind::Loop:
+      case NetNodeKind::MakeAggregate:
+      case NetNodeKind::ProjectField:
+      case NetNodeKind::MakeVariant:
+      case NetNodeKind::MatchVariant:
+      case NetNodeKind::MakeUnique:
+      case NetNodeKind::DerefUnique:
+        error("LOOM-VER-120",
+              "node kind " + std::string(toString(N.Kind)) +
+                  " is not representable in loom-net-ir v1 lowering "
+                  "(control-flow/aggregate lowering is a recorded Phase 2B "
+                  "blocker; clean-rejected upstream as LOOM-MID-079/011/020)",
+              F.QualifiedName + " node " + std::to_string(N.Id));
+        break;
+      default:
+        break;
+      }
+    }
+  }
+
+  // --- Rule: no duplicate function names ---
+  void checkUniqueFunctionNames(const NetModule &M) {
+    std::set<std::string> Names;
+    for (const NetFunction &F : M.Functions) {
+      if (!Names.insert(F.QualifiedName).second) {
+        error("LOOM-VER-080",
+              "duplicate function name '" + F.QualifiedName + "'",
+              "module");
+      }
+    }
+  }
+};
+
+} // namespace
+
+VerifierResult verifyNetModule(const NetModule &M) {
+  Verifier V;
+
+  // F7 FIX: reject empty modules — a module with zero functions is not a
+  // valid compilation result (spec §8.2: never emit partial success).
+  if (M.Functions.empty()) {
+    V.error("LOOM-VER-100", "empty module: zero functions (spec §8.2: no "
+            "partial success artifacts)", "module");
+    V.Result.Valid = false;
+    return V.Result;
+  }
+
+  V.checkUniqueFunctionNames(M);
+  for (const NetFunction &F : M.Functions) {
+    // F7 FIX: reject empty functions — a function with zero nodes is a
+    // vacuous result, not a valid lowering.
+    if (F.Nodes.empty()) {
+      V.error("LOOM-VER-101",
+              "empty function: zero nodes (vacuous lowering, spec §8.2)",
+              F.QualifiedName);
+      continue;
+    }
+    V.checkWires(F);
+    V.checkPortLinearity(F);
+    V.checkDupEraseTypes(F);
+    V.checkZeroUseValues(F);
+    V.checkIoTokenLinearity(F);
+    V.checkScalarWidths(F);
+    V.checkSupportedNodeKinds(F);
+    V.checkReturnDefinesOutputs(F);
+    V.checkConstValues(F);
+  }
+  V.checkDeterminism(M);
+  V.Result.Valid = V.Result.Diags.empty();
+  return V.Result;
+}
+
+VerifierResult verifyNetIRText(std::string_view Text) {
+  NetModule M;
+  std::string Err;
+  if (!NetModule::parse(Text, M, Err)) {
+    VerifierResult R;
+    R.Valid = false;
+    R.Diags.push_back({"LOOM-VER-090", "parse error: " + Err, "input"});
+    return R;
+  }
+  return verifyNetModule(M);
+}
+
+} // namespace loom::middleend

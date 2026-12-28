@@ -1,4 +1,4 @@
-# Loom Phase 1 — consolidated build (ticket T-301a, 2026-12-25)
+# Loom Phase 1+2 — consolidated build (ticket T-301a, updated T-401 2026-12-25)
 #
 # Builds the monolithic Loom frontend driver: all checker TUs of lanes
 # A (subset/effects/opaque), B (alias/ownership), C (metadata) plus the
@@ -124,3 +124,102 @@ foreach(neg IN ITEMS neg_renamed_mangled neg_shifted_index neg_shape neg_deleted
     ${CMAKE_SOURCE_DIR}/tests/ir_lowering/references_exclusive.cpp)
   set_tests_properties(binding-${neg} PROPERTIES WILL_FAIL TRUE)
 endforeach()
+
+# === Phase 2 middle-end (T-401 gate ticket, 2026-12-25) ===================
+#
+# Backend-independent linear net IR + curated pipeline configuration +
+# allowed-IR contract. NetIR/CuratedPipeline/AllowedIRContract/NetIRVerifier
+# are pure C++20 (no Clang/LLVM includes). MiddleEndPipeline is the
+# LLVM-dependent orchestrator (T-402/T-403/T-406).
+
+set(LOOM_MIDDLEEND_PURE_SOURCES
+  ${CMAKE_SOURCE_DIR}/src/middleend/NetIR.cpp
+  ${CMAKE_SOURCE_DIR}/src/middleend/CuratedPipeline.cpp
+  ${CMAKE_SOURCE_DIR}/src/middleend/AllowedIRContract.cpp
+  ${CMAKE_SOURCE_DIR}/src/middleend/NetIRVerifier.cpp
+)
+
+add_library(loom-middleend STATIC ${LOOM_MIDDLEEND_PURE_SOURCES})
+target_include_directories(loom-middleend PUBLIC
+  ${CMAKE_SOURCE_DIR}/src/middleend
+  ${CMAKE_SOURCE_DIR}/src/frontend
+)
+target_compile_options(loom-middleend PRIVATE -fno-exceptions -fno-rtti)
+
+# LLVM-dependent middle-end pipeline (T-402/T-403/T-406).
+# Includes SideTable.cpp (pure C++20 frontend metadata) since the pipeline
+# consumes loom-side-table v1 records.
+add_library(loom-middleend-llvm STATIC
+  ${CMAKE_SOURCE_DIR}/src/middleend/MiddleEndPipeline.cpp
+  ${CMAKE_SOURCE_DIR}/src/frontend/metadata/SideTable.cpp
+)
+target_include_directories(loom-middleend-llvm PUBLIC
+  ${CMAKE_SOURCE_DIR}/src/middleend
+  ${CMAKE_SOURCE_DIR}/src/frontend
+)
+target_compile_options(loom-middleend-llvm PRIVATE -fno-exceptions -fno-rtti)
+target_link_libraries(loom-middleend-llvm PUBLIC loom-middleend LLVM)
+
+# NetIR serialization round-trip + classification unit test (T-401).
+add_executable(netir-roundtrip-test
+  ${CMAKE_SOURCE_DIR}/src/middleend/netir_roundtrip_test.cpp
+)
+target_link_libraries(netir-roundtrip-test PRIVATE loom-middleend)
+target_compile_options(netir-roundtrip-test PRIVATE -fno-exceptions -fno-rtti)
+add_test(NAME netir-roundtrip COMMAND netir-roundtrip-test)
+
+# Independent net IR verifier tests incl. corrupted-IR fixtures (T-404/T-405).
+add_executable(netir-verifier-test
+  ${CMAKE_SOURCE_DIR}/src/middleend/netir_verifier_test.cpp
+)
+target_link_libraries(netir-verifier-test PRIVATE loom-middleend)
+target_compile_options(netir-verifier-test PRIVATE -fno-exceptions -fno-rtti)
+add_test(NAME netir-verifier COMMAND netir-verifier-test)
+
+# Net IR verifier CLI (T-404): reads .netir text, exit 0=valid 1=invalid.
+add_executable(netir-verify
+  ${CMAKE_SOURCE_DIR}/src/middleend/netir_verify_main.cpp
+)
+target_link_libraries(netir-verify PRIVATE loom-middleend)
+target_compile_options(netir-verify PRIVATE -fno-exceptions -fno-rtti)
+
+# Curated pipeline + allowed-IR contract audit record (T-401): writes the
+# configuration audit to stdout; ctest verifies exit 0. The full audit text
+# is captured to artifacts/phase-2/T-401/ by the verifier.
+add_executable(middleend-config-audit
+  ${CMAKE_SOURCE_DIR}/src/middleend/config_audit_main.cpp
+)
+target_link_libraries(middleend-config-audit PRIVATE loom-middleend)
+target_compile_options(middleend-config-audit PRIVATE -fno-exceptions -fno-rtti)
+add_test(NAME middleend-config-audit COMMAND middleend-config-audit)
+
+# Loom Phase 2 middle-end CLI driver (T-406): runs the full pipeline
+# (curated cleanup -> allowed-IR check -> single-IO-root -> RefToWirePair ->
+# LinearizeSSA) + independent verifier on a .ll + .sidetable pair.
+add_executable(loom-middleend-driver
+  ${CMAKE_SOURCE_DIR}/src/middleend/loom_middleend_main.cpp
+)
+target_link_libraries(loom-middleend-driver PRIVATE loom-middleend-llvm loom-middleend LLVM)
+target_compile_options(loom-middleend-driver PRIVATE -fno-exceptions -fno-rtti)
+
+# === Phase 3 backend (Stage B, 2026-12-27) ===
+# IvyEmitter: verified loom-net-ir v1 -> deterministic Ivy text for the
+# pinned VineLang/vine commit cf0c325834d5bf4c8d43aa36f7fb76faf2496988.
+# Pure C++20 (consumes NetIR only; no LLVM dependency).
+add_library(loom-backend STATIC
+  ${CMAKE_SOURCE_DIR}/src/backend/IvyEmitter.cpp
+)
+target_include_directories(loom-backend PUBLIC
+  ${CMAKE_SOURCE_DIR}/src/backend
+  ${CMAKE_SOURCE_DIR}/src/middleend
+)
+target_compile_options(loom-backend PRIVATE -fno-exceptions -fno-rtti)
+target_link_libraries(loom-backend PUBLIC loom-middleend)
+
+# Ivy emitter CLI: loom-ivy-emitter <file.netir> -o <out.iv>
+#   [--entry <mangled>] [--entry-args v1,v2,...]
+add_executable(loom-ivy-emitter
+  ${CMAKE_SOURCE_DIR}/src/backend/ivy_emitter_main.cpp
+)
+target_link_libraries(loom-ivy-emitter PRIVATE loom-backend)
+target_compile_options(loom-ivy-emitter PRIVATE -fno-exceptions -fno-rtti)
