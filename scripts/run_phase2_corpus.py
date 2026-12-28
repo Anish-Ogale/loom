@@ -18,9 +18,9 @@ file arguments) the gate is fail-closed in both directions: a corpus file
 missing from the JSON, a JSON entry with no corpus file, or any status/diagnostic
 deviation exits 1. The gate is ACTIVE on every invocation whenever the JSON
 exists — including explicit file lists — so an explicit list cannot masquerade
-as a full-corpus gate run (Watchdog round-2 LOW). Ad-hoc probes of
-not-yet-listed files require the explicit `--probe` flag, which disables the
-gate (legacy behavior: exit 1 if any pipeline FAIL). All corpus files are
+as a full-corpus gate run (Watchdog round-2 LOW). Any explicit file list is
+treated as a gate run; use `--probe` for ad-hoc or subset runs (it disables
+the gate: legacy behavior, exit 1 if any pipeline FAIL). All corpus files are
 Phase-1-positive, so an emit_ir failure is always a gate failure. Without the
 expectations file the runner falls back to the original behavior.
 
@@ -196,8 +196,16 @@ def main() -> int:
         # Fail closed on stale expectation entries too (file removed from the
         # corpus but still listed in the JSON — drift in the other direction).
         listed = {f.name for f in files}
+        explicit = len(args) > 1
         for stale in sorted(set(expectations) - listed):
-            gate_failures.append(f"{stale}: expectation entry has no corpus file")
+            if explicit:
+                gate_failures.append(
+                    f"{stale}: in expectations JSON but not in the explicit "
+                    f"file list (any explicit list is a gate run; use "
+                    f"--probe for ad-hoc subset runs)")
+            else:
+                gate_failures.append(
+                    f"{stale}: expectation entry has no corpus file")
         if gate_failures:
             print(f"EXPECTATION GATE: FAIL ({len(gate_failures)} deviations)")
             for g in gate_failures:

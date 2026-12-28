@@ -1881,6 +1881,46 @@ bool lowerFunctionToNet(Function &F, const loom::metadata::SideTable &ST,
       if (!Ty->isIntegerTy() || Ty->getIntegerBitWidth() >= 32)
         return UINT32_MAX; // not a deferred narrow op
       const unsigned W = Ty->getIntegerBitWidth();
+      if (W == 1) {
+        // i1 boolean ops (Stage B gate ticket: VER-090). Operands are already
+        // boolean wires (n32 0/1); and/or/xor are closed over {0,1}, so no
+        // mask is needed and the result keeps the boolean type letter — the
+        // generic narrow path below would retype to n32(1) ("u1"), which the
+        // netir format rejects (LOOM-VER-090). Other opcodes on i1 have no
+        // defined C++ source meaning: clean-reject conservatively.
+        PrimOp Op;
+        switch (BO->getOpcode()) {
+        case Instruction::And:
+          Op = PrimOp::N32And;
+          break;
+        case Instruction::Or:
+          Op = PrimOp::N32Or;
+          break;
+        case Instruction::Xor:
+          Op = PrimOp::N32Xor;
+          break;
+        default: {
+          MiddleEndDiagnostic D;
+          D.Code = "LOOM-MID-070";
+          D.Message = "unsupported i1 binary operator: " +
+                      std::string(BO->getOpcodeName()) +
+                      " (only and/or/xor are defined on booleans)";
+          D.Loc = Loc;
+          Result.Diags.push_back(std::move(D));
+          LegalizationFailed = true;
+          return UINT32_MAX;
+        }
+        }
+        std::uint32_t L = GetWireFor(BO->getOperand(0), Loc);
+        if (L == UINT32_MAX)
+          return UINT32_MAX;
+        std::uint32_t R = GetWireFor(BO->getOperand(1), Loc);
+        if (R == UINT32_MAX)
+          return UINT32_MAX;
+        std::uint32_t W1 = EmitBinaryNode(Op, L, R, NetType::boolean(), Loc);
+        ValueToWire[V] = W1;
+        return W1;
+      }
       std::uint32_t L = GetWireFor(BO->getOperand(0), Loc);
       if (L == UINT32_MAX)
         return UINT32_MAX;
@@ -1950,6 +1990,23 @@ bool lowerFunctionToNet(Function &F, const loom::metadata::SideTable &ST,
                               Pred == CmpInst::ICMP_SLE ||
                               Pred == CmpInst::ICMP_SGT ||
                               Pred == CmpInst::ICMP_SGE;
+      if (W == 1 && SignedPred) {
+        // Signed predicates on i1 have no C++ bool meaning. Post-cleanup
+        // instcombine canonicalizes all four signed i1 predicates into exact
+        // and/or/xor forms, so this guard is unreachable defense-in-depth for
+        // real source; it stays as a conservative backstop for hand-crafted
+        // IR. (Watchdog Stage B gate-ticket audit LOW-1: the (x^signbit)-
+        // signbit identity is exact for WS=1 — the rejection reason is
+        // semantic, not numerical.)
+        MiddleEndDiagnostic D;
+        D.Code = "LOOM-MID-071";
+        D.Message = "signed icmp predicate on i1 boolean operands is not "
+                    "defined";
+        D.Loc = Loc;
+        Result.Diags.push_back(std::move(D));
+        LegalizationFailed = true;
+        return UINT32_MAX;
+      }
       if (SignedPred) {
         L = EmitSignExt(L, W, Loc);
         if (L == UINT32_MAX)

@@ -67,7 +67,9 @@
 
 ## Corpus results detail (29 Phase 1 positive files)
 
-### Passing end-to-end (11/29) — verified trustworthy after Watchdog re-audit
+> **SUPERSEDED (2026-12-28, Stage B housekeeping ticket):** the lists below are the historical 2026-12-25 record (11 pass / 18 clean-reject). The current steady state is **13 pass / 16 clean-reject** — `pure_functions` and `templates_concepts` moved to the pass set in the Phase 2B addendum (2026-12-27, "Corpus result" below), and the authoritative per-file record is now gate-enforced in `tests/ir_lowering/phase2-expectations.json` (any deviation fails `ctest phase2-corpus`). Current pass set (13): `aggregates`, `copy_vs_move`, `core_scalars`, `enums`, `immutable_globals`, `io_effect_summary`, `io_ordering`, `io_start_unevaluated`, `pure_functions`, `scalars_basic`, `scalars_conversions`, `templates_concepts`, `zero_use_erasable`. Current reject set (16): `alias_disjoint_fields`, `control_flow`, `guarded_dead_branch`, `io_guarded_arms`, `io_read_ops`, `loops_ownership`, `member_functions`, `range_for`, `recursive_tree`, `references_exclusive`, `references_readonly`, `scope_exit`, `std_array`, `tree_conveniences`, `unique_ptr_ops`, `variants_nested`.
+
+### Passing end-to-end (11/29) — historical 2026-12-25 record, superseded (see banner above)
 `aggregates`, `copy_vs_move`, `core_scalars`, `enums`, `immutable_globals`,
 `io_effect_summary`, `io_ordering`, `io_start_unevaluated`, `scalars_basic`,
 `scalars_conversions`, `zero_use_erasable`.
@@ -80,7 +82,7 @@ name-matching bypass) or miscompiled (use-after-free, placeholder
 lowerings). The remaining 11 are verified to have correct, non-empty net IR
 structure.
 
-### Cleanly rejected (18/29) — all with proper LOOM-MID-* diagnostics, zero crashes
+### Cleanly rejected (18/29) — historical 2026-12-25 record, superseded (see banner above; `pure_functions` and `templates_concepts` in this table now PASS)
 
 | File | Reason | Diagnostic codes |
 |---|---|---|
