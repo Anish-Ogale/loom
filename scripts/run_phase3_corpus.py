@@ -25,7 +25,10 @@ Pin provenance (Watchdog F-6): before running, the harness verifies (a) the
 vine checkout HEAD equals the pin and (b) the IVM binary matches the
 provenance stamp <ivm>.provenance.json (vine_head + ivm_sha256 recorded at
 build time), so a stale binary built from a different commit cannot pass.
-Rebuild + restamp with:
+Vine checkout resolution (Stage A 2026-12-28): $LOOM_VINE_DIR if set, else
+third_party/vine when promoted, else artifacts/phase-0/T-002/vine; the IVM
+binary is $LOOM_IVM if set, else <vine>/../target/debug/ivm. Rebuild +
+restamp with:
     cd artifacts/phase-0/T-002/vine
     CARGO_TARGET_DIR=../target cargo build -p vine-cli --no-default-features --bin ivm
     python3 - <<'EOF'
@@ -45,6 +48,7 @@ EOF
 """
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -56,9 +60,32 @@ EMITTER = ROOT / "build-w1" / "loom-ivy-emitter"
 VERIFIER = ROOT / "build-w1" / "netir-verify"
 EMIT_IR = ROOT / "scripts" / "emit_ir.py"
 TEST_DIR = ROOT / "tests" / "ir_lowering" / "phase3"
-IVM = ROOT / "artifacts" / "phase-0" / "T-002" / "target" / "debug" / "ivm"
-VINE_DIR = ROOT / "artifacts" / "phase-0" / "T-002" / "vine"
 VINE_PIN = "cf0c325834d5bf4c8d43aa36f7fb76faf2496988"
+
+
+def resolve_vine_dir() -> Path:
+    """Stage A (2026-12-28) LOOM_VINE_DIR resolution: explicit env override
+    first, then prefer a promoted third_party/vine checkout, then fall back
+    to the gitignored artifacts/phase-0/T-002/vine pin checkout. The exact
+    commit hash is verified against VINE_PIN on every run (below)."""
+    env = os.environ.get("LOOM_VINE_DIR")
+    candidates = []
+    if env:
+        candidates.append(Path(env))
+    candidates.append(ROOT / "third_party" / "vine")
+    candidates.append(ROOT / "artifacts" / "phase-0" / "T-002" / "vine")
+    for c in candidates:
+        if (c / "cli").is_dir() and (c / "ivm").is_dir():
+            return c
+    return candidates[-1]
+
+
+VINE_DIR = resolve_vine_dir()
+# IVM binary: env override, else the cargo target dir sibling of the vine
+# checkout (<vine>/../target/debug/ivm — matches the documented build with
+# CARGO_TARGET_DIR=../target).
+IVM = Path(os.environ.get(
+    "LOOM_IVM", str(VINE_DIR.parent / "target" / "debug" / "ivm")))
 
 
 def run(cmd, cwd=ROOT, text=True, **kw):
@@ -218,7 +245,8 @@ def main() -> int:
             f"return 0; }}\n")
         native_bin = out_dir / (src.stem + "_native")
         rn = run(["clang++", "-std=c++20", "-O3", "-fno-exceptions",
-                  "-fno-rtti", f"-I{ROOT / 'include'}",
+                  "-fno-rtti", "-ffp-contract=off",
+                  f"-I{ROOT / 'include'}",
                   str(main_cpp), "-o", str(native_bin)])
         if not step("native_build", rn.returncode == 0,
                     rn.stderr.strip()[:300]):

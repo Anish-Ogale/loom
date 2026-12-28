@@ -29,8 +29,8 @@
 // the effects lane and the metadata lane, per AllowlistEffectOracle.h's
 // consolidated-driver contract.
 //
-// Tool args: the mandated driver flags (-std=c++20 -fno-exceptions -fno-rtti,
-// spec §2.1) plus the known-good include set. The Loom public-header
+// Tool args: the mandated driver flags (-std=c++20 -fno-exceptions -fno-rtti
+// -ffp-contract=off, spec §2.1/§2.5) plus the known-good include set. The Loom public-header
 // directory comes from the LOOM_INCLUDE_DIR compile definition (set by
 // CMakeLists.txt); it is passed as -I (NOT -isystem) per the T-301a decision
 // record — see artifacts/phase-1/T-301a/ISYSTEM-DIFF.md for the measured
@@ -74,6 +74,9 @@ namespace {
 
 std::vector<std::string> toolArgs(bool Relaxed) {
   std::vector<std::string> Args = {"-std=c++20"};
+  // spec §2.5 (Stage A 2026-12-28): float contraction is off in every mode so
+  // no llvm.fmuladd is formed; explicit std::fma remains cleanly rejected.
+  Args.push_back("-ffp-contract=off");
   if (!Relaxed) {
     Args.push_back("-fno-exceptions");
     Args.push_back("-fno-rtti");

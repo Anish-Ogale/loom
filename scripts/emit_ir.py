@@ -29,6 +29,9 @@ CLANG_FLAGS = [
     "-std=c++20",
     "-fno-exceptions",
     "-fno-rtti",
+    # spec §2.5 (Stage A 2026-12-28): contraction off so no llvm.fmuladd is
+    # ever formed; the native differential oracle passes the same flag.
+    "-ffp-contract=off",
     f"-I{INCLUDE}",
     "-S",
     "-emit-llvm",

@@ -159,6 +159,13 @@ target_include_directories(loom-middleend-llvm PUBLIC
 )
 target_compile_options(loom-middleend-llvm PRIVATE -fno-exceptions -fno-rtti)
 target_link_libraries(loom-middleend-llvm PUBLIC loom-middleend LLVM)
+# Stage A closeout 2026-12-28 (Watchdog N-1): the middle-end's Loom public
+# header exemption canonicalizes debug paths against this directory
+# (real_path + directory-prefix compare), mirroring the frontend convention
+# in src/frontend/LoomNamespaceUtils.h.
+target_compile_definitions(loom-middleend-llvm PRIVATE
+  LOOM_INCLUDE_DIR="${CMAKE_SOURCE_DIR}/include"
+)
 
 # NetIR serialization round-trip + classification unit test (T-401).
 add_executable(netir-roundtrip-test
@@ -223,3 +230,25 @@ add_executable(loom-ivy-emitter
 )
 target_link_libraries(loom-ivy-emitter PRIVATE loom-backend)
 target_compile_options(loom-ivy-emitter PRIVATE -fno-exceptions -fno-rtti)
+
+# === Stage A (2026-12-28): corpus runners as deterministic ctest gates ===
+# phase2-corpus: expectation-gated against
+# tests/ir_lowering/phase2-expectations.json (documented Phase 2B steady
+# state: 13 pass / 16 clean-reject; any deviation fails the gate).
+# phase3-corpus: full differential vs native clang++ -O3 -ffp-contract=off
+# on the pinned IVM (cf0c3258); requires the pinned debug ivm binary and its
+# provenance stamp — see scripts/run_phase3_corpus.py docstring.
+# Covers the Phase 2B checks and the Phase 3 differential tests
+# (io_ordering, io_start_unevaluated, io_effect_summary via phase2-corpus;
+# signed_narrow, f64_drop, f64_args, etc. via phase3-corpus).
+set(LOOM_CTEST_CORPUS_OUT ${CMAKE_CURRENT_BINARY_DIR}/ctest-corpora)
+add_test(NAME phase2-corpus
+  COMMAND ${Python3_EXECUTABLE}
+          ${CMAKE_SOURCE_DIR}/scripts/run_phase2_corpus.py
+          ${LOOM_CTEST_CORPUS_OUT}/phase2)
+set_tests_properties(phase2-corpus PROPERTIES TIMEOUT 1800)
+add_test(NAME phase3-corpus
+  COMMAND ${Python3_EXECUTABLE}
+          ${CMAKE_SOURCE_DIR}/scripts/run_phase3_corpus.py
+          ${LOOM_CTEST_CORPUS_OUT}/phase3)
+set_tests_properties(phase3-corpus PROPERTIES TIMEOUT 1800)

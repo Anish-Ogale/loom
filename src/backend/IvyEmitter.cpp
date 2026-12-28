@@ -320,10 +320,8 @@ struct NetEmitter {
       if (!Callee)
         return fail("LOOM-BE-030", "call to unknown callee '" +
                                        N.CalleeName + "'");
-      if (!validNetName(N.CalleeName))
-        return fail("LOOM-BE-031", "callee name '" + N.CalleeName +
-                                       "' contains characters outside the "
-                                       "Ivy path alphabet");
+      if (N.CalleeName.empty())
+        return fail("LOOM-BE-031", "callee name is empty");
       if (N.InputWires.size() != Callee->ParamTypes.size())
         return fail("LOOM-BE-032", "call arg count " +
                                        std::to_string(N.InputWires.size()) +
@@ -374,7 +372,7 @@ struct NetEmitter {
       for (std::uint32_t RW : N.OutputWires)
         ResultWires.push_back(W(RW));
       Slots.push_back(buildTree(ResultWires));
-      Out << "ivm:graft[:loom:" << N.CalleeName << "] = "
+      Out << "ivm:graft[:loom:" << ivySafeName(N.CalleeName) << "] = "
           << chainSlots(Slots) << "\n";
       if (CalleeIO)
         CurIO = NextIO;
@@ -398,27 +396,62 @@ struct NetEmitter {
     return fail("LOOM-BE-041", "unknown node kind");
   }
 
-  /// Validates a mangled name against the Ivy lexer's path alphabet.
-  static bool validNetName(const std::string &Name) {
-    if (Name.empty())
-      return false;
+  /// Maps a mangled LLVM name to its Ivy text emission name (Watchdog
+  /// Stage A closeout 2026-12-28, BE-031). The pinned Ivy lexer
+  /// (ivy/src/text/lexer.rs:68-80 @ cf0c325) accepts names made of
+  /// ':'-separated XID_continue segments — ASCII subset [A-Za-z0-9_:] —
+  /// and REJECTS other punctuation such as '.' (LLVM ".llvm.<hash>"
+  /// suffixes), '$', etc. Names inside the alphabet pass through
+  /// unchanged; any other name is deterministically byte-encoded (_xHH_
+  /// per byte) so the emitted text stays lexable. The encoding is
+  /// injective across both classes (as-is names never contain an _xHH_
+  /// token, and the byte encoding is uniquely parseable), so distinct
+  /// mangled names can never collide in the emitted .iv.
+  static std::string ivySafeName(const std::string &Name) {
+    static const char Hex[] = "0123456789ABCDEF";
+    auto IsHex = [](char C) {
+      return (C >= '0' && C <= '9') || (C >= 'A' && C <= 'F') ||
+             (C >= 'a' && C <= 'f');
+    };
+    bool AsIs = !Name.empty();
     for (char C : Name) {
       const bool Ok = (C >= 'a' && C <= 'z') || (C >= 'A' && C <= 'Z') ||
-                      (C >= '0' && C <= '9') || C == '_';
-      if (!Ok)
-        return false;
+                      (C >= '0' && C <= '9') || C == '_' || C == ':';
+      if (!Ok) {
+        AsIs = false;
+        break;
+      }
     }
-    return true;
+    if (AsIs) {
+      // An as-is name must not contain an escape token (_xHH_), or it
+      // could collide with the byte-encoding of a different name.
+      for (std::size_t I = 0; I + 5 <= Name.size(); ++I) {
+        if (Name[I] == '_' && Name[I + 1] == 'x' && IsHex(Name[I + 2]) &&
+            IsHex(Name[I + 3]) && Name[I + 4] == '_') {
+          AsIs = false;
+          break;
+        }
+      }
+    }
+    if (AsIs)
+      return Name;
+    std::string Out;
+    Out.reserve(Name.size() * 5);
+    for (unsigned char C : Name) {
+      Out += "_x";
+      Out += Hex[C >> 4];
+      Out += Hex[C & 0xF];
+      Out += '_';
+    }
+    return Out;
   }
 
   /// Emits the full net text (body first into a side buffer, then the
   /// interface statement, so fresh-wire numbering is single-pass and
   /// deterministic).
   bool emit() {
-    if (!validNetName(F.QualifiedName))
-      return fail("LOOM-BE-031", "function name '" + F.QualifiedName +
-                                     "' contains characters outside the Ivy "
-                                     "path alphabet");
+    if (F.QualifiedName.empty())
+      return fail("LOOM-BE-031", "function name is empty");
     // --- Pre-scan: portals and IO boundary nodes (no fresh allocs) ---
     const NetNode *IOStart = nullptr;
     const NetNode *IOFinish = nullptr;
@@ -659,7 +692,7 @@ bool emitMainWrapper(const NetModule &M, const IvyEmitterOptions &Opts,
   Out << "iv:main {\n";
   Out << "  ^ = ivm:x(" << FA << " " << FB << ")\n";
   Out << Prologue.str();
-  Out << "  ivm:graft[:loom:" << Opts.EntryFunction
+  Out << "  ivm:graft[:loom:" << NetEmitter::ivySafeName(Opts.EntryFunction)
       << "] = " << NetEmitter::chainSlots(Slots) << "\n";
   for (const auto &[W, T] : RetErasures) {
     if (T.kind() == NetTypeKind::F64)
@@ -686,12 +719,10 @@ IvyEmitterResult emitIvyModule(const NetModule &M,
     R.Error = "[LOOM-BE-070] empty module";
     return R;
   }
-  if (!Opts.EntryFunction.empty() &&
-      !NetEmitter::validNetName(Opts.EntryFunction)) {
-    R.Error = "[LOOM-BE-031] entry function name '" + Opts.EntryFunction +
-              "' contains characters outside the Ivy path alphabet";
-    return R;
-  }
+  // Entry function names are matched raw against the module (findFunction)
+  // and sanitized for Ivy text at emission (NetEmitter::ivySafeName), so
+  // names outside the plain [A-Za-z0-9_] alphabet (e.g. LLVM ".llvm.<hash>"
+  // suffixes) are accepted here (Stage A closeout, BE-031).
 
   // Deterministic function order: sorted by qualified name.
   std::vector<const NetFunction *> Funcs;
@@ -762,7 +793,7 @@ IvyEmitterResult emitIvyModule(const NetModule &M,
       R.Error = E.Err;
       return R;
     }
-    Out << ":loom:" << F->QualifiedName << " {\n";
+    Out << ":loom:" << NetEmitter::ivySafeName(F->QualifiedName) << " {\n";
     std::string Text = E.Out.str();
     // Indent body lines by two spaces for readability (deterministic).
     std::istringstream Lines(Text);

@@ -18,8 +18,10 @@
 
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Analysis/LoopInfo.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Constants.h"
+#include "llvm/IR/Dominators.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
@@ -29,6 +31,8 @@
 #include "llvm/IR/Verifier.h"
 #include "llvm/IRReader/IRReader.h"
 #include "llvm/Passes/PassBuilder.h"
+#include "llvm/Support/FileSystem.h"
+#include "llvm/Support/Path.h"
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/raw_ostream.h"
 
@@ -37,6 +41,10 @@
 #include <sstream>
 
 using namespace llvm;
+
+#ifndef LOOM_INCLUDE_DIR
+#define LOOM_INCLUDE_DIR "include"
+#endif
 
 namespace loom::middleend {
 
@@ -71,44 +79,77 @@ static bool isIOIntrinsicName(llvm::StringRef Name) {
   return false;
 }
 
-/// Returns true if the function's debug info places it in a Loom public
-/// header (include/inet/). These are approved opaque header internals
-/// (spec §2.1) — their native reference implementations are not checked or
-/// lowered to net IR.
+/// Returns true if the function's debug info places it in the CANONICAL Loom
+/// public-header directory (<LOOM_INCLUDE_DIR>/inet/). These are approved
+/// opaque header internals (spec §2.1) — their native reference
+/// implementations are not checked or lowered to net IR.
+///
+/// Watchdog N-1 (Stage A closeout, 2026-12-28): the previous trailing-
+/// component match exempted ANY user path ending in
+/// <dir>/include/inet/{core,tree,intrinsics}.hpp from all middle-end checks
+/// (empirically demonstrated with a poisoned proj/include/inet/tree.hpp).
+/// This now mirrors the frontend convention (src/frontend/
+/// LoomNamespaceUtils.h): paths are canonicalized with real_path (symlinks
+/// resolved) and compared as a directory prefix against the canonical
+/// <LOOM_INCLUDE_DIR>/inet.
+///
+/// Trust model (Watchdog MEDIUM-2, recorded honestly): the check compares
+/// canonicalized debug-path STRINGS, never file content — a hand-crafted .ll
+/// can spoof an absolute canonical path and exempt an arbitrary body (the old
+/// component match was strictly easier to spoof; this narrows but does not
+/// close that class). Relative path claims are never exempt (fail-closed,
+/// cwd-independent). The end-to-end pipeline is unaffected because the
+/// Phase 1 frontend gates real source before any .ll exists; the exposure is
+/// standalone middle-end-driver runs on hand-crafted .ll, and an exempt
+/// function still cannot be called end-to-end (emitter LOOM-BE-030).
 static bool isInLoomPublicHeader(const llvm::Function &F) {
   const llvm::DISubprogram *SP = F.getSubprogram();
   if (!SP)
     return false;
-  // Watchdog F-8: the previous substring match (File.contains("include/inet/"))
-  // could exempt user code whose path merely contains that substring. Match
-  // exact trailing path components instead: <dir>/include/inet/<header>.
-  llvm::SmallString<256> FullPath;
+  llvm::SmallString<256> FilePath;
   llvm::StringRef File = SP->getFilename();
+  if (File.empty())
+    return false;
   if (File.starts_with("/")) {
-    FullPath = File;
+    FilePath = File;
   } else {
     llvm::StringRef Dir = SP->getDirectory();
-    FullPath = Dir;
-    if (!FullPath.empty() && FullPath.back() != '/')
-      FullPath.push_back('/');
-    FullPath.append(File);
+    FilePath = Dir;
+    if (!FilePath.empty() && FilePath.back() != '/')
+      FilePath.push_back('/');
+    FilePath.append(File);
   }
-  llvm::SmallVector<llvm::StringRef, 8> Components;
-  llvm::StringRef Rest(FullPath);
-  while (!Rest.empty()) {
-    auto Parts = Rest.split('/');
-    if (!Parts.first.empty())
-      Components.push_back(Parts.first);
-    Rest = Parts.second;
-  }
-  if (Components.size() < 3)
+  // Fail-closed on relative debug paths (Watchdog MEDIUM-2): a relative
+  // claim cannot be verified against the canonical include directory
+  // independently of the process cwd, so it is NEVER exempt — verdicts are
+  // cwd-independent by construction. emit_ir.py produces absolute header
+  // directories (absolute -I), so real pipeline output is unaffected;
+  // hand-crafted .ll with relative claims is checked rather than exempted.
+  if (!llvm::sys::path::is_absolute(FilePath))
     return false;
-  const llvm::StringRef Header = Components.back();
-  if (Header != "core.hpp" && Header != "tree.hpp" &&
-      Header != "intrinsics.hpp")
+  namespace fs = llvm::sys::fs;
+  namespace path = llvm::sys::path;
+  llvm::SmallString<256> InetDir(LOOM_INCLUDE_DIR);
+  path::append(InetDir, "inet");
+  llvm::SmallString<256> RealFile, RealDir;
+  std::error_code FileEC = fs::real_path(FilePath, RealFile);
+  std::error_code DirEC = fs::real_path(InetDir, RealDir);
+  // Fall back to the as-given paths (made absolute, dots removed) when
+  // real_path fails; LOOM_INCLUDE_DIR is absolute in the CMake build.
+  llvm::SmallString<256> AbsFile(FileEC ? FilePath : RealFile);
+  llvm::SmallString<256> AbsDir(DirEC ? InetDir : RealDir);
+  if (FileEC)
+    fs::make_absolute(AbsFile);
+  if (DirEC)
+    fs::make_absolute(AbsDir);
+  path::remove_dots(AbsFile, /*remove_dot_dot=*/true);
+  path::remove_dots(AbsDir, /*remove_dot_dot=*/true);
+  llvm::StringRef FileS(AbsFile);
+  llvm::StringRef DirS(AbsDir);
+  if (!FileS.starts_with(DirS))
     return false;
-  return Components[Components.size() - 2] == "inet" &&
-         Components[Components.size() - 3] == "include";
+  llvm::StringRef Rest = FileS.drop_front(DirS.size());
+  return Rest.starts_with("/") && Rest.size() > 1;
 }
 
 //===----------------------------------------------------------------------===//
@@ -598,6 +639,10 @@ void runSingleIORootCheck(Module &M, MiddleEndResult &Result) {
   // are skipped consistently with runLinearizeSSA.
   std::map<std::string, std::set<std::string>> CallGraph; // caller -> callees
   std::map<std::string, std::vector<const CallInst *>> IOStartSites;
+  // N-2 (Watchdog Stage A closeout, 2026-12-28): every direct call site,
+  // callee -> [(caller, CI)], for the dynamic-execution counting in Step 2b.
+  std::map<std::string, std::vector<std::pair<std::string, CallInst *>>>
+      CallSites;
 
   for (Function &F : M) {
     if (F.isDeclaration() || F.getName().starts_with("llvm.") ||
@@ -610,6 +655,8 @@ void runSingleIORootCheck(Module &M, MiddleEndResult &Result) {
           if (!Callee)
             continue;
           CallGraph[F.getName().str()].insert(Callee->getName().str());
+          CallSites[Callee->getName().str()].push_back(
+              {F.getName().str(), CI});
           if (isIOStart(*Callee))
             IOStartSites[F.getName().str()].push_back(CI);
         }
@@ -664,6 +711,185 @@ void runSingleIORootCheck(Module &M, MiddleEndResult &Result) {
       }
       Result.Diags.push_back(std::move(D));
       return;
+    }
+  }
+
+  // Step 2b (Watchdog N-2, Stage A closeout 2026-12-28): static site
+  // counting alone misses ONE static io_start() site executed multiple
+  // times dynamically (e.g. a helper containing io_start called twice from
+  // the entry — empirically benign under implicit IO threading at the pin,
+  // but a spec-letter violation). Spec §6.3 item 3 requires at most one
+  // DYNAMIC io_start() root across the entry path/call graph, so
+  // conservatively reject every shape where a single site can execute more
+  // than once:
+  //   (a) an io_start-reachable function with >=2 distinct call sites
+  //       inside the entry's reachable call graph;
+  //   (b) a call site of an io_start-reachable function inside a loop body;
+  //   (c) an io_start-reachable function on a call cycle (recursion through
+  //       intermediaries; MID-042 below covers only direct io_start
+  //       callers reaching themselves).
+  //
+  // Accepted conservatism (Watchdog LOW-1, recorded honestly): mutually
+  // exclusive call shapes (e.g. `if (c) helper(); else helper();` with
+  // io_start inside helper) are rejected by (a) although exactly one call
+  // executes dynamically — a path-sensitive exemption requires the Phase 2B
+  // control-flow structuring work and is deferred to it. Spec §6.3 item 3
+  // mandates conservative checking.
+
+  // IoReaching: functions that can reach an evaluated io_start() site
+  // (reverse reachability over the call graph).
+  std::map<std::string, std::set<std::string>> RevGraph; // callee -> callers
+  for (const auto &[Caller, Callees] : CallGraph)
+    for (const std::string &Callee : Callees)
+      RevGraph[Callee].insert(Caller);
+  std::set<std::string> IoReaching;
+  {
+    std::vector<std::string> WL;
+    for (const auto &[Caller, Sites] : IOStartSites)
+      WL.push_back(Caller);
+    while (!WL.empty()) {
+      std::string Cur = WL.back();
+      WL.pop_back();
+      if (IoReaching.count(Cur))
+        continue;
+      IoReaching.insert(Cur);
+      auto It = RevGraph.find(Cur);
+      if (It != RevGraph.end())
+        for (const std::string &Caller : It->second)
+          WL.push_back(Caller);
+    }
+  }
+
+  auto rejectMID043 = [&](const std::string &Msg,
+                          const Function *LocF) -> void {
+    MiddleEndDiagnostic D;
+    D.Code = "LOOM-MID-043";
+    D.Message = Msg;
+    if (LocF)
+      if (const DISubprogram *SP = LocF->getSubprogram()) {
+        D.Loc.File = SP->getFilename().str();
+        D.Loc.Line = SP->getLine();
+      }
+    Result.Diags.push_back(std::move(D));
+  };
+
+  // (d) the io_start sites THEMSELVES (Watchdog HIGH-1, Stage A closeout
+  // round 1): an evaluated io_start() call inside a loop body executes once
+  // per iteration from ONE static site — the shape checks (a)/(b) cannot see,
+  // because they examine call sites OF io_start-reachable functions, never
+  // the io_start call instruction itself. Note (Watchdog round-2 wording
+  // correction): the Phase 1 effects lane emits LOOM-EFF-005 for
+  // source-level io_start-in-loop, but that lane is NOT in the emit_ir.py
+  // path (metadata lane only) — this middle-end check is the operative layer
+  // for real-source .ll as well as hand-crafted input, and stays live the
+  // moment Phase 2B lands control-flow lowering (arch §5.9).
+  for (const auto &[Caller, Sites] : IOStartSites) {
+    for (const CallInst *CI : Sites) {
+      if (const Function *CallerF = CI->getFunction()) {
+        DominatorTree DT(*const_cast<Function *>(CallerF));
+        LoopInfo LI(DT);
+        if (LI.getLoopFor(CI->getParent())) {
+          rejectMID043(
+              "dynamic single-IO-root violation (AIR-IOROOT-001, spec §6.3 "
+              "item 3): evaluated io_start() call site inside a loop body in "
+              "function '" +
+                  Caller +
+                  "' executes once per iteration from one static site",
+              CallerF);
+          return;
+        }
+      }
+    }
+  }
+
+  // (c) call cycles among io_start-reachable functions. Global (not
+  // per-entry): every defined function is a potential entry (Step 2 model),
+  // so any such cycle is reachable from some entry.
+  for (const std::string &Start : IoReaching) {
+    std::set<std::string> Visited;
+    std::vector<std::string> WL = {Start};
+    while (!WL.empty()) {
+      std::string Cur = WL.back();
+      WL.pop_back();
+      auto It = CallGraph.find(Cur);
+      if (It == CallGraph.end())
+        continue;
+      for (const std::string &Callee : It->second) {
+        if (Callee == Start) {
+          rejectMID043(
+              "dynamic single-IO-root violation (AIR-IOROOT-001, spec §6.3 "
+              "item 3): io_start-reachable function '" +
+                  Start +
+                  "' is on a call cycle, so one static io_start() site can "
+                  "execute multiple times dynamically",
+              M.getFunction(Start));
+          return;
+        }
+        if (Visited.insert(Callee).second)
+          WL.push_back(Callee);
+      }
+    }
+  }
+
+  // (a)+(b) per potential entry (same every-function-is-a-potential-entry
+  // model as Step 2).
+  for (Function &F : M) {
+    if (F.isDeclaration() || F.getName().starts_with("llvm.") ||
+        isIOIntrinsicName(F.getName()) || isInLoomPublicHeader(F))
+      continue;
+    std::set<std::string> Reachable;
+    std::vector<std::string> Worklist = {F.getName().str()};
+    while (!Worklist.empty()) {
+      std::string Cur = Worklist.back();
+      Worklist.pop_back();
+      if (Reachable.count(Cur))
+        continue;
+      Reachable.insert(Cur);
+      auto It = CallGraph.find(Cur);
+      if (It != CallGraph.end())
+        for (const std::string &Callee : It->second)
+          Worklist.push_back(Callee);
+    }
+    for (const std::string &G : Reachable) {
+      if (!IoReaching.count(G))
+        continue;
+      auto It = CallSites.find(G);
+      if (It == CallSites.end())
+        continue;
+      std::set<const CallInst *> InGraphSites;
+      for (const auto &[Caller, CI] : It->second) {
+        if (!Reachable.count(Caller))
+          continue;
+        InGraphSites.insert(CI);
+        // (b) call site inside a loop body: the callee (and therefore the
+        // io_start site it reaches) can execute once per iteration.
+        if (Function *CallerF = CI->getFunction()) {
+          DominatorTree DT(*CallerF);
+          LoopInfo LI(DT);
+          if (LI.getLoopFor(CI->getParent())) {
+            rejectMID043(
+                "dynamic single-IO-root violation (AIR-IOROOT-001, spec "
+                "§6.3 item 3): call site of io_start-reachable function '" +
+                    G + "' inside a loop body in function '" + Caller +
+                    "' (reachable from entry '" + F.getName().str() +
+                    "') can execute the io_start() site once per iteration",
+                CallerF);
+            return;
+          }
+        }
+      }
+      if (InGraphSites.size() >= 2) {
+        rejectMID043(
+            "dynamic single-IO-root violation (AIR-IOROOT-001, spec §6.3 "
+            "item 3): io_start-reachable function '" +
+                G + "' has " + std::to_string(InGraphSites.size()) +
+                " distinct call sites reachable from entry '" +
+                F.getName().str() +
+                "', so one static io_start() site can execute multiple "
+                "times dynamically",
+            &F);
+        return;
+      }
     }
   }
 
@@ -1099,6 +1325,25 @@ bool lowerFunctionToNet(Function &F, const loom::metadata::SideTable &ST,
         if (CI->getOperand(0)->getType()->isIntegerTy() &&
             CI->getOperand(0)->getType()->getIntegerBitWidth() < 32)
           continue;
+      }
+      if (auto *FC = dyn_cast<FCmpInst>(&I)) {
+        // Deferred De Morgan chain lowering for unordered/ONE predicates
+        // (Stage A closeout 2026-12-28, feasibility map item 8a): built on
+        // demand in GetWireFor from the ordered vi:f32:*/vi:f64:* primitives.
+        switch (FC->getPredicate()) {
+        case CmpInst::FCMP_ULT:
+        case CmpInst::FCMP_ULE:
+        case CmpInst::FCMP_UGT:
+        case CmpInst::FCMP_UGE:
+        case CmpInst::FCMP_UNE:
+        case CmpInst::FCMP_UNO:
+        case CmpInst::FCMP_ONE:
+        case CmpInst::FCMP_UEQ:
+        case CmpInst::FCMP_ORD:
+          continue;
+        default:
+          break;
+        }
       }
 
       std::uint32_t NodeId = NextNodeId;
@@ -1727,6 +1972,100 @@ bool lowerFunctionToNet(Function &F, const loom::metadata::SideTable &ST,
       std::uint32_t W1 = EmitBinaryNode(Op, L, R, NetType::boolean(), Loc);
       ValueToWire[V] = W1;
       return W1;
+    }
+    if (auto *FC = dyn_cast<FCmpInst>(V)) {
+      // Deferred unordered/ONE fcmp lowering (Stage A closeout 2026-12-28,
+      // feasibility map item 8a): exact De Morgan identities over the
+      // ordered vi:f32:*/vi:f64:* primitives, which carry IEEE NaN semantics
+      // at the pin (util/src/arithmetic.rs:107-158 @ cf0c325):
+      //   ULT = ¬OGE   ULE = ¬OGT   UGT = ¬OLE   UGE = ¬OLT
+      //   UNE = ¬OEQ   UNO = ¬(OLE∨OGE)   ONE = OLT∨OGT   UEQ = ¬(OLT∨OGT)
+      //   ORD = OLE∨OGE (ordered iff not NaN; instcombine folds x==x to
+      //   fcmp ord, so it is reachable from C++ source)
+      // Ordered predicates (OLT/OLE/OEQ/OGT/OGE) are lowered by the Phase A
+      // node and never reach here; FCMP_FALSE/TRUE remain clean-rejected
+      // (LOOM-MID-072) — instcombine folds them before lowering in practice.
+      const CmpInst::Predicate Pred = FC->getPredicate();
+      const bool IsF64 = FC->getOperand(0)->getType()->isDoubleTy();
+      const PrimOp Lt = IsF64 ? PrimOp::F64Lt : PrimOp::F32Lt;
+      const PrimOp Le = IsF64 ? PrimOp::F64Le : PrimOp::F32Le;
+      const PrimOp Eq = IsF64 ? PrimOp::F64Eq : PrimOp::F32Eq;
+      const PrimOp Gt = IsF64 ? PrimOp::F64Gt : PrimOp::F32Gt;
+      const PrimOp Ge = IsF64 ? PrimOp::F64Ge : PrimOp::F32Ge;
+      std::uint32_t L = GetWireFor(FC->getOperand(0), Loc);
+      if (L == UINT32_MAX)
+        return UINT32_MAX;
+      std::uint32_t R = GetWireFor(FC->getOperand(1), Loc);
+      if (R == UINT32_MAX)
+        return UINT32_MAX;
+      auto Cmp = [&](PrimOp Op) -> std::uint32_t {
+        return EmitBinaryNode(Op, L, R, NetType::boolean(), Loc);
+      };
+      // Boolean NOT on the n32 0/1 representation: xor with 1. The result is
+      // retyped to boolean (Watchdog LOW-2): EmitConstBinop types its result
+      // n32(32,false), but chain results must carry the boolean type letter
+      // like direct cmp results (type-letter-sensitive positions such as
+      // function returns).
+      auto Not = [&](std::uint32_t W) -> std::uint32_t {
+        if (W == UINT32_MAX)
+          return UINT32_MAX;
+        std::uint32_t NW = EmitConstBinop(PrimOp::N32Xor, W, 1, Loc, false);
+        if (NW == UINT32_MAX)
+          return UINT32_MAX;
+        for (NetWire &Wr : Out.Wires)
+          if (Wr.Id == NW) {
+            Wr.Type = NetType::boolean();
+            break;
+          }
+        for (NetNode &N : Out.Nodes)
+          for (std::uint32_t Ow : N.OutputWires)
+            if (Ow == NW) {
+              N.Type = NetType::boolean();
+              break;
+            }
+        return NW;
+      };
+      auto Or = [&](std::uint32_t A, std::uint32_t B) -> std::uint32_t {
+        if (A == UINT32_MAX || B == UINT32_MAX)
+          return UINT32_MAX;
+        return EmitBinaryNode(PrimOp::N32Or, A, B, NetType::boolean(), Loc);
+      };
+      std::uint32_t Result = UINT32_MAX;
+      switch (Pred) {
+      case CmpInst::FCMP_ULT:
+        Result = Not(Cmp(Ge));
+        break;
+      case CmpInst::FCMP_ULE:
+        Result = Not(Cmp(Gt));
+        break;
+      case CmpInst::FCMP_UGT:
+        Result = Not(Cmp(Le));
+        break;
+      case CmpInst::FCMP_UGE:
+        Result = Not(Cmp(Lt));
+        break;
+      case CmpInst::FCMP_UNE:
+        Result = Not(Cmp(Eq));
+        break;
+      case CmpInst::FCMP_UNO:
+        Result = Not(Or(Cmp(Le), Cmp(Ge)));
+        break;
+      case CmpInst::FCMP_ONE:
+        Result = Or(Cmp(Lt), Cmp(Gt));
+        break;
+      case CmpInst::FCMP_UEQ:
+        Result = Not(Or(Cmp(Lt), Cmp(Gt)));
+        break;
+      case CmpInst::FCMP_ORD:
+        Result = Or(Cmp(Le), Cmp(Ge));
+        break;
+      default:
+        return UINT32_MAX; // not a deferred chain predicate
+      }
+      if (Result == UINT32_MAX)
+        return UINT32_MAX;
+      ValueToWire[V] = Result;
+      return Result;
     }
     return UINT32_MAX;
   };

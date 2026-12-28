@@ -1,0 +1,110 @@
+{
+  "schema": "loom-phase2-expectations/v1",
+  "recorded": "2026-12-28 Stage A baseline (HEAD 5d9caa2, pre-Stage-A-fixes)",
+  "note": "Phase 2 pipeline steady state for tests/ir_lowering/*.cpp. All 29 files are Phase-1-positive (tests/ir_lowering/manifest.json): emit_ir must succeed for every file. 'pass' = full pipeline + verifier + determinism succeed. 'reject' = pipeline clean-rejects with a [LOOM-...] diagnostic (documented Phase 2B blockers); 'diag' is the expected first diagnostic code and must appear in stderr. Any deviation (new pass, new reject, changed code, crash, emit failure) fails the gate.",
+  "tests": {
+    "aggregates.cpp": {
+      "expect": "pass"
+    },
+    "alias_disjoint_fields.cpp": {
+      "expect": "reject",
+      "diag": "LOOM-MID-011"
+    },
+    "control_flow.cpp": {
+      "expect": "reject",
+      "diag": "LOOM-MID-079"
+    },
+    "copy_vs_move.cpp": {
+      "expect": "pass"
+    },
+    "core_scalars.cpp": {
+      "expect": "pass"
+    },
+    "enums.cpp": {
+      "expect": "pass"
+    },
+    "guarded_dead_branch.cpp": {
+      "expect": "reject",
+      "diag": "LOOM-MID-021"
+    },
+    "immutable_globals.cpp": {
+      "expect": "pass"
+    },
+    "io_effect_summary.cpp": {
+      "expect": "pass"
+    },
+    "io_guarded_arms.cpp": {
+      "expect": "reject",
+      "diag": "LOOM-MID-079"
+    },
+    "io_ordering.cpp": {
+      "expect": "pass"
+    },
+    "io_read_ops.cpp": {
+      "expect": "reject",
+      "diag": "LOOM-MID-021"
+    },
+    "io_start_unevaluated.cpp": {
+      "expect": "pass"
+    },
+    "loops_ownership.cpp": {
+      "expect": "reject",
+      "diag": "LOOM-MID-010"
+    },
+    "member_functions.cpp": {
+      "expect": "reject",
+      "diag": "LOOM-MID-021"
+    },
+    "pure_functions.cpp": {
+      "expect": "pass"
+    },
+    "range_for.cpp": {
+      "expect": "reject",
+      "diag": "LOOM-MID-021"
+    },
+    "recursive_tree.cpp": {
+      "expect": "reject",
+      "diag": "LOOM-MID-021"
+    },
+    "references_exclusive.cpp": {
+      "expect": "reject",
+      "diag": "LOOM-MID-011"
+    },
+    "references_readonly.cpp": {
+      "expect": "reject",
+      "diag": "LOOM-MID-011"
+    },
+    "scalars_basic.cpp": {
+      "expect": "pass"
+    },
+    "scalars_conversions.cpp": {
+      "expect": "pass"
+    },
+    "scope_exit.cpp": {
+      "expect": "reject",
+      "diag": "LOOM-MID-021"
+    },
+    "std_array.cpp": {
+      "expect": "reject",
+      "diag": "LOOM-MID-021"
+    },
+    "templates_concepts.cpp": {
+      "expect": "pass"
+    },
+    "tree_conveniences.cpp": {
+      "expect": "reject",
+      "diag": "LOOM-MID-021"
+    },
+    "unique_ptr_ops.cpp": {
+      "expect": "reject",
+      "diag": "LOOM-MID-021"
+    },
+    "variants_nested.cpp": {
+      "expect": "reject",
+      "diag": "LOOM-MID-021"
+    },
+    "zero_use_erasable.cpp": {
+      "expect": "pass"
+    }
+  }
+}

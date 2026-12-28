@@ -30,13 +30,25 @@ C++20 + headers ──┤
                     Clang LLVM 23.1 IR generation
                               │
                               ▼
-       curated -O3 cleanup + post-cleanup IR contract check
+        Step 0: degenerate-CFG pre-cleanup scan (LOOM-MID-083)
                               │
                               ▼
-                      RefToWirePair
+              Step 1: curated -O3 cleanup
                               │
                               ▼
-          LinearizeSSA + independent net IR verifier
+        Step 2: AllowedIRCheck (post-cleanup IR contract, §5.2)
+                              │
+                              ▼
+        Step 3: SingleIORootCheck (dynamic single-IO-root, §6.3)
+                              │
+                              ▼
+               Step 4: RefToWirePair (§5.3)
+                              │
+                              ▼
+        Step 5: LinearizeSSA + net IR construction (§5.5)
+                              │
+                              ▼
+               Step 6: independent NetIRVerifier (§5.6)
                               │
                               ▼
                  verified linear net IR
@@ -49,7 +61,13 @@ C++20 + headers ──┤
                  IVM             (Phase 5)
 ```
 
-The complete order is **curated `-O3` cleanup + post-cleanup contract check** → `RefToWirePair` → `LinearizeSSA` + independent net IR verifier → backend emission. There is no outlining pass: all code lowers to interaction nets (PD-1).
+The complete canonical order (locked 2026-12-28, Stage A closeout; identical in
+`docs/01_ARCHITECTURE.md` §2/§5.2/§5.3 and in `src/middleend/MiddleEndPipeline.cpp`)
+is **degenerate-CFG scan → curated `-O3` cleanup → AllowedIRCheck →
+SingleIORootCheck → RefToWirePair → LinearizeSSA → NetIRVerifier → backend**
+(`IvyEmitter`, or the Phase 5 AOT compiler once that stage is reached). There is
+no outlining pass in stages A–C: all code lowers to interaction nets (PD-1; see
+the §8 amendment note for the Phase 5 carve-out).
 
 If a required invariant cannot be established, the driver emits a Loom diagnostic and stops. It MUST NOT fall back to unsafe aliasing, implicit duplication, or unverified output.
 
@@ -104,6 +122,8 @@ Clang/LLVM 23.1 runs a **curated** `-O3` configuration before net lowering; blin
 
 A contract check runs immediately after curated cleanup and before `RefToWirePair`. The independent net IR verifier rechecks the same prohibitions after `LinearizeSSA`, and the backend verifier rechecks the final net IR before `IvyEmitter`. The contract applies to every value and region: all IR is net-lowered (PD-1), so no operation is exempt.
 
+**Ordering reconciliation (locked 2026-12-28, Stage A closeout):** the canonical order is cleanup → AllowedIRCheck (this check) → SingleIORootCheck → RefToWirePair → LinearizeSSA → NetIRVerifier → backend. In v1, AllowedIRCheck clean-rejects any surviving pointer-typed value (LOOM-MID-011/021), so the §5.3 wire-pair transformation currently operates only on references already eliminated by cleanup (metadata-validation role, LOOM-MID-050/051) — surviving exclusive `T&` are rejected downstream (LOOM-MID-060) rather than transformed. When the full §5.3 transformation is implemented (Phase 2B design item), the pointer rejection in this check must be scoped together with RefToWirePair so that approved reference parameters survive to it; the locked order above is the contract both designs must satisfy.
+
 | Category | Required post-cleanup rule |
 |---|---|
 | Scalar types | Only the Phase 0 approved scalar widths and encodings are allowed. Unapproved widths such as `i33` or `i128` are rejected unless an explicit, semantics-preserving legalization to an approved width has already occurred; implicit truncation is forbidden. |
@@ -129,6 +149,8 @@ For each surviving function boundary with an exclusive `T&` parameter:
 
 References already removed by inlining or scalar replacement require no residual transformation, but their frontend checks and metadata remain mandatory. The pass must handle multiple returns and must reject an output that is undefined on any normal path.
 
+**v1 status (recorded 2026-12-28):** steps 1–3 are not yet implemented as an IR transformation; `runRefToWirePair` validates side-table consistency and records the wire-pair plan (LOOM-MID-050/051), and surviving exclusive `T&` are clean-rejected downstream (LOOM-MID-060). See the §5.2 ordering reconciliation for the locked pass order this design must fit.
+
 ### 5.4 SROA and field-level read sets
 
 SROA computes field-level read sets before `LinearizeSSA` inserts duplication, so that borrows and copies duplicate only what is actually read where the type-directed rules permit it. For `const T&` borrows, the language specification's Section 4.2 type-directed value and field-wise rules apply.
@@ -150,6 +172,8 @@ For each net-resident value on each control-flow path:
 | 2 or more, linear-only | Emit a diagnostic; never insert `δ` |
 
 For `n > 2` uses, the balanced tree splits the ordered use list into `ceil(n/2)` and `floor(n/2)` groups recursively. Use order is the stable IR order recorded by the pass. This makes FileCheck tests and emitted nets reproducible.
+
+**n-ary δ → balanced binary dup expansion (recorded 2026-12-28, Stage A closeout):** the v1 net IR carries a single n-ary `@inet.dup` node per multi-use value (Phase C inserts one Dup node fanning out to all users); the balanced binary expansion happens at Ivy emission — `IvyEmitter::emitDupTree` recursively splits the output list into `ceil(n/2)`/`floor(n/2)` halves, emitting a balanced binary tree of binary dup nodes (depth `⌈log₂ n⌉`) in the `.iv` text. Pinned upstream contrast (VineLang/vine @ `cf0c325`): Vine builds *linear* dup chains — left-folded binary forks for locals (`vine/src/features/local.rs:192-202`) and right-associated `chain_binary` for n-ary nodes (`vine/src/backend.rs:195`, `ivy/src/translate/common.rs:19-32`), depth `n−1`. Both are semantically equivalent duplications; Loom's balanced tree is deterministic and shallower. Ivy encoding: dup is an ordinary named node (`vi:dup` → `ivm:y`, a binary comb with label 1, `ivm/src/program.rs:221-225`); the runtime y-comb copies the value into both auxiliary ports (`ivm/src/runtime/interact.rs:91,132-137`).
 
 The pass must also handle aggregate fields, phi inputs, branch-specific consumers, loop-carried values, and early returns. A static count is sufficient only for straight-line cases; otherwise the pass uses path-sensitive ownership sets. If exactly-once consumption cannot be proven on every path, compilation fails.
 
@@ -180,6 +204,16 @@ C++20 non-evaluation of unselected computation is a lowering invariant, not mere
 - Ivy emission must ensure that only the selected arm receives an active evaluation path. Inactive content that is entirely erasable may be removed through approved type-directed erasure interactions without evaluating its computation. An inactive arm containing an effect token or any other non-erasable value must **never be constructed or connected to an active evaluation path**; creating it and disconnecting or erasing it later would violate the zero-use and erasure contracts. Merely constructing any inactive arm beside the selected arm is insufficient if the runtime can evaluate it eagerly.
 
 The post-cleanup contract check, independent net IR verifier, and emitter tests must check these guards. A violation is rejected rather than preserved as an eager net that can diverge, trap, form a vicious circle, or perform an observable effect where native C++20 would not.
+
+## 5.9 Guarded branch lowering target — `ivm:branch` and continuation-passing nets
+
+Recorded 2026-12-28 (Stage A closeout) from the pinned upstream VineLang/vine @ `cf0c3258…`; this is the mechanism the Phase 2B region-structuring design MUST use to satisfy §5.8. v1 status: multi-BB control flow is clean-rejected (LOOM-MID-079) until that design lands.
+
+**Pinned `ivm:branch` semantics** (`ivm/src/host/ext/common.rs:57-66`): an extrinsic function taking `(index: u32, branches: Branches)` plus one output wire. It looks up `branches[index]` (out-of-range index routes to the extrinsic error path, `ivm/src/host/ext.rs:474-477`) and links the output wire to a graft of the selected continuation net — i.e. the selected continuation is *executed* at that wire. The `Branches` array is materialized from a nilary `ivm:branch` node whose name-children are net names (`ivm/src/program.rs:256-264`). For a boolean condition, `index` is the bool as u32 (0/1) selecting between two continuation grafts.
+
+**Upstream lowering chain (Vine):** `if`/`match` → VIR stages + `InterfaceKind::Branch(then,else)` / `::Match(enum, stages)` (`vine/src/features/condition.rs:164-173`, `vine/src/structures/vir.rs:90-96`) → `TemplateNode::If`/`::Match` (`vine/src/components/emitter.rs:106-114`) → `vi:bool:if[then,else]` / `vi:enum:match` nets (`vine/src/structures/template.rs:77-87`) → `ivm:branch[else,then]` — note the child **swap** so `index = bool` selects directly (`vine/src/backend.rs:202-204`) — and `ivm:branch[stages...]` indexed by the enum tag for `match` (`vine/src/backend.rs:209-218`). Constant conditions never reach `ivm:branch`: an optimizer rule picks the selected child and links a graft directly (`vine/src/backend.rs:165-174`).
+
+**Continuation-passing pattern:** Vine compiles each function into a graph of *stages* whose exits are *transfers* to *interfaces* (continuations). At emission each stage becomes a separate top-level net, and a transfer becomes a node whose **name-children are the names of the continuation nets** while its ports carry the live variables (the context). `ivm:branch` receives the index plus the array of compiled continuation nets and grafts (executes) the selected one with the captured context (`ivm/src/runtime/graft.rs:127-160`). Control flow is therefore net-selection-plus-grafting — continuation-passing style where continuations are first-class, nameable nets; `match` generalizes the same mechanism to N continuations indexed by the variant tag. Loom's Phase 2B structured-control-flow lowering must reproduce this pattern while preserving §5.8: only the selected arm's continuation receives an active evaluation path, and inactive arms containing effect tokens or other non-erasable values are never constructed.
 
 ## 6. Linear net IR
 
@@ -234,6 +268,8 @@ Parallel scheduling may change performance and memory high-water measurements. T
 **Decision PD-1 (user, 2026-12-25):** Loom lowers programs to pure interaction nets only. There are no Loom-defined native code regions, no outlining pass, no `runtime_ffi` C ABI bridge, and no custom-extrinsic integration path. Emitted Ivy uses only the pinned IVM's built-in primitives (scalar arithmetic such as `vi:n32:*`/`vi:f32:*`/`vi:f64:*`, and I/O), exactly as Vine itself does; the approved scalar mapping (including boxed `f64` copy via `vi:f64:fork`/`vi:f64:drop`) is recorded in `docs/evidence/phase-0/scalar-mapping.md`.
 
 The Phase 0 custom-native-extrinsic feasibility study (`docs/evidence/phase-0/extrinsic-feasibility.md`) confirmed that an upstream hook exists, but its integration path is **superseded by PD-1** and retained as reference knowledge only. Any future change to this policy requires a specification and roadmap change with explicit user approval.
+
+**PD-1 amendment (user-approved 2026-12-28, campaign kickoff):** stages A–C (Phase 2B completion, Phase 3 parity, Phase 4 parallel IVM) remain strictly pure interaction nets on the pinned IVM — IVM built-ins only, no `runtime_ffi` islands. Starting with the Phase 5 AOT stage (campaign Stage D), compiling the verified linear `NetIR` directly to native machine code (and collapsing proven-pure regions into native code) is authorized, subject to the Phase 5 design record (language choice, lock-free progress and memory-reclamation arguments) and differential verification against the pinned IVM, all reviewed at that stage's gate. Until then this section's pure-nets letter remains fully in force.
 
 ## 9. Error, artifact, and reproducibility contracts
 

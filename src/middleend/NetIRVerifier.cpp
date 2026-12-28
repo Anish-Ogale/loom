@@ -11,6 +11,7 @@
 
 #include "NetIRVerifier.h"
 
+#include <algorithm>
 #include <functional>
 #include <map>
 #include <set>
@@ -119,6 +120,95 @@ struct Verifier {
     }
   }
 
+  // --- Rule: node InputWires/OutputWires agree with the wire Producer/
+  // Consumer annotations (Watchdog N-4, Stage A closeout 2026-12-28) ---
+  // The emitter re-derives connectivity from the node input/output lists,
+  // so a .netir whose wire annotations disagree with the node lists is
+  // corrupted IR that the previous rules accepted as VALID (empirically
+  // demonstrated with a discontinuity probe: a wire annotated as consumed
+  // by node 1 while node 3 also listed it as input). Cross-check at
+  // node-id level: port-index conventions differ per node kind (e.g. Dup
+  // output ports start at 1), so port indices are deliberately not compared.
+  void checkWireNodeConsistency(const NetFunction &F) {
+    std::map<std::uint32_t, const NetWire *> Wires;
+    for (const NetWire &W : F.Wires)
+      Wires[W.Id] = &W;
+    std::map<std::uint32_t, const NetNode *> Nodes;
+    for (const NetNode &N : F.Nodes)
+      Nodes[N.Id] = &N;
+
+    for (const NetNode &N : F.Nodes) {
+      for (std::uint32_t Wid : N.InputWires) {
+        auto It = Wires.find(Wid);
+        if (It == Wires.end()) {
+          error("LOOM-VER-070",
+                "node " + std::to_string(N.Id) + " lists nonexistent wire " +
+                    std::to_string(Wid) + " as input",
+                F.QualifiedName);
+          continue;
+        }
+        if (It->second->Consumer.NodeId != N.Id) {
+          error("LOOM-VER-071",
+                "node " + std::to_string(N.Id) + " lists wire " +
+                    std::to_string(Wid) +
+                    " as input, but the wire's consumer annotation is node " +
+                    std::to_string(It->second->Consumer.NodeId) +
+                    " (node inputs and wire annotations disagree)",
+                F.QualifiedName);
+        }
+      }
+      for (std::uint32_t Wid : N.OutputWires) {
+        auto It = Wires.find(Wid);
+        if (It == Wires.end()) {
+          error("LOOM-VER-072",
+                "node " + std::to_string(N.Id) + " lists nonexistent wire " +
+                    std::to_string(Wid) + " as output",
+                F.QualifiedName);
+          continue;
+        }
+        if (It->second->Producer.NodeId != N.Id) {
+          error("LOOM-VER-073",
+                "node " + std::to_string(N.Id) + " lists wire " +
+                    std::to_string(Wid) +
+                    " as output, but the wire's producer annotation is node " +
+                    std::to_string(It->second->Producer.NodeId) +
+                    " (node outputs and wire annotations disagree)",
+                F.QualifiedName);
+        }
+      }
+    }
+    for (const NetWire &W : F.Wires) {
+      if (W.Consumer.NodeId != UINT32_MAX) {
+        auto It = Nodes.find(W.Consumer.NodeId);
+        if (It != Nodes.end() &&
+            std::find(It->second->InputWires.begin(),
+                      It->second->InputWires.end(),
+                      W.Id) == It->second->InputWires.end()) {
+          error("LOOM-VER-074",
+                "wire " + std::to_string(W.Id) +
+                    " is annotated as consumed by node " +
+                    std::to_string(W.Consumer.NodeId) +
+                    ", but that node does not list the wire as input",
+                F.QualifiedName);
+        }
+      }
+      if (W.Producer.NodeId != UINT32_MAX) {
+        auto It = Nodes.find(W.Producer.NodeId);
+        if (It != Nodes.end() &&
+            std::find(It->second->OutputWires.begin(),
+                      It->second->OutputWires.end(),
+                      W.Id) == It->second->OutputWires.end()) {
+          error("LOOM-VER-075",
+                "wire " + std::to_string(W.Id) +
+                    " is annotated as produced by node " +
+                    std::to_string(W.Producer.NodeId) +
+                    ", but that node does not list the wire as output",
+                F.QualifiedName);
+        }
+      }
+    }
+  }
+
   // --- Rule: δ only on copyable types; ε only on erasable types ---
   void checkDupEraseTypes(const NetFunction &F) {
     for (const NetNode &N : F.Nodes) {
@@ -183,15 +273,33 @@ struct Verifier {
 
   // --- Rule: no zero-use non-erasable values (spec §4.2.6) ---
   void checkZeroUseValues(const NetFunction &F) {
-    // Count uses of each node's output wires.
+    // Count uses of each node's output wires from the node input lists
+    // (the authoritative connectivity the emitter re-derives from).
     std::map<std::uint32_t, int> OutputWireUseCount;
     for (const NetNode &N : F.Nodes) {
       for (std::uint32_t Wid : N.InputWires)
         OutputWireUseCount[Wid]++;
     }
-    // Also count wire-level consumers.
+    // Wire-level consumer annotations that NO node input reflects still
+    // count as a use (conservative; the LOOM-VER-070..075 consistency rule
+    // reports the disagreement itself). Consistent annotations are not
+    // double-counted (Watchdog N-4: the old code counted both sources and
+    // double-counted every consistent use).
     for (const NetWire &W : F.Wires) {
-      if (W.Consumer.NodeId != UINT32_MAX)
+      if (W.Consumer.NodeId == UINT32_MAX)
+        continue;
+      bool ListedByConsumer = false;
+      for (const NetNode &N : F.Nodes) {
+        if (N.Id != W.Consumer.NodeId)
+          continue;
+        for (std::uint32_t Wid : N.InputWires)
+          if (Wid == W.Id) {
+            ListedByConsumer = true;
+            break;
+          }
+        break;
+      }
+      if (!ListedByConsumer)
         OutputWireUseCount[W.Id]++;
     }
 
@@ -505,6 +613,7 @@ VerifierResult verifyNetModule(const NetModule &M) {
     }
     V.checkWires(F);
     V.checkPortLinearity(F);
+    V.checkWireNodeConsistency(F);
     V.checkDupEraseTypes(F);
     V.checkZeroUseValues(F);
     V.checkIoTokenLinearity(F);

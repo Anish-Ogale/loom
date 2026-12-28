@@ -366,3 +366,77 @@ sanitizer stress matrix, pre-registered claim rules.
 | N-3 crash shapes | 5/5 clean-reject LOOM-MID-083, rc=1, no artifact | auditor round-2b probes |
 | R3-1 clamp probes | out-of-range args rc=2; max u64 rc=0 | this addendum + auditor round-3b |
 | Git hygiene | HEAD `2ef39b5` unchanged; index clean; single worktree; zero commits by agents | verified repeatedly incl. by auditors |
+
+---
+
+## Stage A closeout addendum (2026-12-28, campaign kickoff session)
+
+Base: user commit `5d9caa2`. Scope: close the remaining Stage A audit items (N-1, N-2, N-4, BE-031, unordered fcmp chains), apply the user-approved spec/doc updates, wire the corpora into ctest. All work UNCOMMITTED pending user review. Raw probe artifacts: `artifacts/phase-3/stageA-closeout/`.
+
+### Closed audit items (each with executed evidence)
+
+| Item | Fix | Evidence |
+|---|---|---|
+| N-1 header exemption residual | `isInLoomPublicHeader` now canonicalizes debug paths (`real_path`) and prefix-compares against `<LOOM_INCLUDE_DIR>/inet`, mirroring the frontend convention (`LoomNamespaceUtils.h`); `LOOM_INCLUDE_DIR` defined for `loom-middleend-llvm` | poisoned `proj/include/inet/tree.hpp` probe now clean-rejects rc=1 `[LOOM-MID-077]` located inside the poisoned header (was rc=0, zero diagnostics); canonical-header corpus behavior unchanged (phase-2 gate per-file identical) |
+| N-2 static-vs-dynamic IO-root counting | `runSingleIORootCheck` Step 2b: per-entry dynamic-execution counting — ≥2 distinct in-graph call sites of an io_start-reachable function, loop-body call sites, and call cycles among io_start-reachable functions all clean-reject **LOOM-MID-043** | the reviewer's round2-f4c2 repro (one static io_start site executed twice via repeated calls) now rejects rc=1 MID-043 — previously it passed the entire pipeline; corpus unaffected (gate identical) |
+| N-4 verifier annotation gap | new `checkWireNodeConsistency` rule (**LOOM-VER-070..075**) cross-checks node InputWires/OutputWires against wire Producer/Consumer annotations at node-id level (port-index conventions differ per node kind, so indices are not compared); `checkZeroUseValues` no longer double-counts consistent annotations | Test 17 fixtures (both disagreement directions) in `netir_verifier_test.cpp`; all corpus netir remain VALID — the rule is consistent with real middle-end output |
+| BE-031 name alphabet | `validNetName` replaced by `ivySafeName`: pass-through for the pinned lexer alphabet (ASCII subset `[A-Za-z0-9_:]` of the `:`-separated XID_continue segments, `ivy/src/text/lexer.rs:68-80`), deterministic injective `_xHH_` byte-encoding otherwise (`.` is NOT lexable, so LLVM `.llvm.<hash>` suffixes must be encoded, not merely allowed) | dotted-name probe (`_Z12phase3_entryddd.llvm.9f2a1c`) emits sanitized, parses and runs on the pinned IVM rc=0 with output identical to the unsanitized base, balanced 880/880 |
+| Unordered fcmp chains | exact De Morgan lowering for ULT/ULE/UGT/UGE/UNE/UNO/ONE/UEQ/ORD over the ordered `vi:f32:*`/`vi:f64:*` primitives, as deferred `GetWireFor` chains (Phase A skips the chain predicates; FCMP_FALSE/TRUE remain clean-rejected) | new `tests/ir_lowering/phase3/fcmp_unordered.cpp` differential test PASSES byte-exact vs native (NaN produced at runtime as `z/z`, z=0.0; pinned `vi:f64:div` is plain IEEE `a/b`); post-cleanup census from this one source: ult×3, ule×1, ugt×1, uge×3, une×3, uno×1, ord×1 (instcombine folds `x==x`→ord, its negation→uno); ONE/UEQ (source-unreachable) validated by a hand-crafted-.ll predicate-swap probe: IVM output `00 01 01 00` = the IEEE truth table, verifier VALID, balanced 1520/1520 |
+
+### Approved spec/doc updates applied (user-approved 2026-12-28)
+
+- spec §2 item 5: `-ffp-contract=off` normative — consolidated driver, `scripts/emit_ir.py`, and the native `clang++ -O3` differential oracle all pass it; explicit `std::fma` remains cleanly rejected (no fma primitive at the pin).
+- spec §3.1 + `scalar-mapping.md` §6 addendum: canonical **zero-extended** narrow-integer storage letter (sign-extension mandatory before signed ops, masking after sext to narrow targets), superseding the scalar-mapping §4 letter; matches the implementation (feasibility-map item X drift removed).
+- arch §2/§5.2/§5.3: canonical pass order locked everywhere — degenerate-CFG scan → curated cleanup → AllowedIRCheck → SingleIORootCheck → RefToWirePair → LinearizeSSA → NetIRVerifier → backend — plus an honest v1 reachability note for §5.3 (surviving `T&` are clean-rejected MID-060; the full transformation is a Phase 2B design item that must be scoped together with the §5.2 pointer rejection).
+- arch §5.5: n-ary δ → balanced binary dup expansion recorded (v1 NetIR carries one n-ary Dup node per multi-use value; `IvyEmitter::emitDupTree` builds the balanced binary tree at emission, depth ⌈log₂ n⌉; contrast with Vine's linear chains, cited to pin source).
+- arch §5.9 (new): `ivm:branch` + continuation-passing lowering recorded from the pinned Vine checkout with file:line citations (ext rule `common.rs:57-66`, Branches materialization `program.rs:256-264`, Vine lowering chain `condition.rs`/`emitter.rs`/`template.rs`/`backend.rs:202-218`, runtime grafting `graft.rs:127-160`); marked as the mechanism Phase 2B region structuring MUST use per §5.8.
+- spec §1/§9, arch §8, roadmap PD-1 record: **PD-1 amendment** (user-approved 2026-12-28) — stages A–C remain strictly pure nets on the pinned IVM; starting with the Phase 5 AOT stage, native codegen from verified NetIR is authorized subject to a separate design record and differential verification at that stage's gate.
+- `scripts/run_phase3_corpus.py`: `LOOM_VINE_DIR` resolution (env override → `third_party/vine` when promoted → `artifacts/phase-0/T-002/vine` fallback; exact pin hash checked every run) + `LOOM_IVM` override; verified empirically in both directions.
+
+### ctest wiring
+
+- **phase2-corpus**: expectation-gated runner — `tests/ir_lowering/phase2-expectations.json` locks the documented steady state (13 pass / 16 clean-reject, with expected diagnostic codes); any deviation (new pass, new reject, changed code, crash, emit failure) fails the gate.
+- **phase3-corpus**: the full differential runner (now 9 tests including `fcmp_unordered`).
+- ctest total: **12/12 passed** (10 pre-existing + the two corpus gates).
+
+### Final verification state (this session, all executed)
+
+| Check | Result |
+|---|---|
+| `scripts/build.sh build-w1` | exit 0, **0 warnings** |
+| ctest | **12/12 passed** |
+| Phase 2 corpus gate | PASS — per-file status + diagnostic codes identical to the recorded pre-change baseline |
+| Phase 3 differential corpus | **9/9 PASS**, byte-exact vs native `clang++ -O3 -ffp-contract=off`, IVM rc=0, Allocated==Freed, deterministic, pin + IVM provenance verified before every run |
+| N-2 repro (helper called twice) | clean-reject LOOM-MID-043, rc=1 |
+| N-1 poisoned-header probe | clean-reject rc=1, diagnostic located inside the poisoned header |
+| ONE/UEQ predicate-swap probe | IVM `00 01 01 00` = IEEE truth table, verifier VALID, balanced 1520/1520 |
+| BE-031 dotted-name probe | sanitized emission parses + runs on pinned IVM, output identical to base, balanced 880/880 |
+| Pinned Release builds (preflight) | `ivm` + `vine` compiler built `--release` from `cf0c3258`, both execute (`ivm 0.0.0` / `vine 0.0.0`) |
+| Git hygiene | HEAD `5d9caa2` unchanged; `git diff --cached` empty; single worktree; zero commits by agents |
+
+### Watchdog combined-diff audit, round 1 (2026-12-28) — FAIL → fixes → re-verified
+
+Report: `artifacts/orchestration/reviews/stageA-closeout-watchdog.md` (probes preserved in `artifacts/orchestration/reviews/wd-stageA-probes/`). Verdict FAIL: 1 HIGH, 2 MEDIUM, 6 LOW. Every end-to-end claim reproduced exactly under independent re-execution (build, ctest 12/12, both corpora, fcmp chain semantics three-way vs native and an independent IEEE truth table, ivySafeName injectivity over a 19,166-name model, doc citations exact against the pin). Findings and dispositions:
+
+| Finding | Disposition |
+|---|---|
+| HIGH-1: Step 2b never examined the io_start site itself — io_start inside a loop body passed (masked today only by MID-079; live hole once Phase 2B lands control flow) | **FIXED**: new check (d) loop-checks every evaluated io_start site (LOOM-MID-043). Reviewer's two reproducers (`n2_loop_helper`, `n2_loop_entry`) now reject MID-043 (verified). Phase 1 LOOM-EFF-005 remains the source-level layer. |
+| MEDIUM-1: expectation gate ignored corpus files missing from the JSON (latent; fires when a file is added) | **FIXED**: full-corpus mode is fail-closed both directions (unlisted file, stale JSON entry); explicit-file invocations are probe mode (legacy). Copy-rig repro (unlisted `zz_unlisted.cpp`) now exits 1 `EXPECTATION GATE: FAIL` (verified). |
+| MEDIUM-2: N-1 exemption trusts debug-path strings (spoofable by hand-crafted .ll); relative-path verdicts were cwd-dependent | **PARTIALLY FIXED / documented**: relative path claims are now never exempt (fail-closed, cwd-independent — verified identical verdict from two cwds on the reviewer's `n1_relative.ll`); absolute-path spoofing of hand-crafted .ll remains a documented trust-model limitation (narrowed vs the old component match; end-to-end pipeline unaffected; exempt functions still cannot be called, emitter LOOM-BE-030). Comment wording corrected (no longer overclaims). |
+| LOW-1: mutually-exclusive call shapes over-rejected by 2b(a) | **Accepted conservatism, documented** in the Step 2b comment (path-sensitive exemption deferred to Phase 2B structuring; spec §6.3 mandates conservative checking). |
+| LOW-2: chain NOT results typed n32 instead of boolean (`returns u32` for bool functions) | **FIXED**: NOT results retyped to `NetType::boolean()`; reviewer's `boolret_chain` probe now serializes `returns bool` (verified). |
+| LOW-3: VER-070..075 deliberately blind to port indices | **Documented** (deliberate; emitter never reads PortIndex; node-id-level rules catch the real disagreement class). |
+| LOW-4: checkZeroUseValues double-count fix changes no outcome | **Kept, recorded honestly** as cosmetic; the real N-4 fix is VER-070..075. |
+| LOW-5: spec §2 item 5 cited LOOM-STD-001 for std::fma; observed rejection is LOOM-MID-027 | **FIXED**: spec text corrected to the IR-level LOOM-MID-027 mechanism. |
+| LOW-6: "Phase 5" vs "Stage D" labels never equated | **FIXED**: spec §1, arch §8, roadmap now read "Phase 5 AOT stage (campaign Stage D)". |
+| INFO (pre-existing, NOT from this diff): i1 bool `&`/`|` + bool return emits netir its own verifier rejects (VER-090 `u1`) | **Escalated, not fixed this session** (out of Stage A scope; fail-closed — the inline verifier catches it, rc=1, no artifact). Recorded in STATE.md for a separate ticket. |
+
+Post-fix re-verification (all executed, logs in `artifacts/phase-3/stageA-closeout/final/`): build exit 0 / 0 warnings (`build2.log`); ctest **12/12** (`ctest2.log`); phase-2 expectation gate PASS with per-file status identical to baseline (`phase2b.log`); phase-3 **9/9** byte-exact (`phase3b.log`); HIGH-1/MEDIUM-1/MEDIUM-2b/LOW-2 reproducers re-run against the fixes (results above). A Watchdog re-audit of the fixes was requested (round 2).
+
+### Watchdog rounds 2–3 (2026-12-28) — PASS, gate satisfied
+
+- **Round 2: PASS** (`artifacts/orchestration/reviews/stageA-closeout-watchdog-round2.md`) — all round-1 findings verified fixed or acceptably disposed by independent re-execution; no new issues from the fixes. Two non-blocking LOWs remained (probe-mode masquerade sharp edge; check-(d) comment overstatement).
+- **Hardening applied:** gate now ACTIVE on every invocation whenever the expectations JSON exists (explicit `--probe` flag required to disable it — masquerade closed); check-(d) comment corrected (the LOOM-EFF-005 lane is not in the emit_ir.py path; check (d) is the operative layer for real-source .ll too). Verified: explicit all-29 list without flag gates PASS; explicit list with unlisted file without flag → EXPECT-FAIL exit 1; with `--probe` → probe mode.
+- **Round 3: PASS** (`artifacts/orchestration/reviews/stageA-closeout-watchdog-round3.md`) — both LOWs verified closed; diff-of-diffs confirms only the runner flag logic + one comment changed since round 2. **Audit chain: R1 FAIL → fixes → R2 PASS → R3 PASS. Stage A gate satisfied.** Two informational wording nits recorded (non-blocking, not fixed to preserve the audited diff).
+
+Not done this session (honest record): libc++ remains untested (carried R2-8c); N-3/N-5 were already closed before `5d9caa2`; the pre-existing VER-090 `u1` issue and the stale early table in `docs/evidence/phase-2/phase-2-summary.md` (lines ~88-101, pre-existing) are escalated not fixed; Stage B/C/D/E not started (session scope: Stage A gate stop).

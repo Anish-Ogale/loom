@@ -46,3 +46,9 @@
 
 - 64-bit integers are **not native** at the pin; the only upstream model is the Vine stdlib software pair `N64(N32, N32)` with `(lo, hi)` conversions (`vi:n64:to_f64` etc., util/src/arithmetic.rs:167-168).
 - **Recorded for Phase 4 (updated for PD-1):** if 64-bit integer support is added, it lowers to `(n32, n32)` software pairs; every 64-bit operation costs multiple n32 ops plus possible built-in extrinsic calls and pair heap cells. Phase 4 benchmarks must measure the cost of net-lowered 64-bit arithmetic against native Clang `-O3` and idiomatic Vine before any 64-bit support is approved. Until then `u64`/`i64` remain rejected per the approved mapping.
+
+## 6. Addendum — canonical zero-extended narrow-integer storage (user-approved 2026-12-28, Stage A closeout)
+
+- **Decision:** the §4 letter ("unsigned types zero-extended, signed types sign-extended") is superseded by the implemented invariant: **all integer values up to 32 bits are stored zero-extended in `n32`, regardless of signedness**. Sign-extension is applied mandatorily at consumption by signed operations (signed comparisons, `sdiv`/`srem`, `ashr`, `sext` casts — the `(x ^ signbit) - signbit` chain), and results are masked back to the narrow width after sign-extension to narrow targets. Backed by the `signed_narrow.cpp` differential test and the Watchdog F-1 wrong-code fix (unmasked sext-to-narrow).
+- **Rationale:** semantically identical to the §4 letter (differentially verified byte-exact vs native `clang++ -O3 -ffp-contract=off` across the signed-narrow adversarial suite), but it matches the implementation and removes the spec-vs-code drift recorded as feasibility-map item X.
+- **Spec fold-in:** `docs/00_LANGUAGE_SPEC.md` §3.1 records this letter in the same 2026-12-28 edit.

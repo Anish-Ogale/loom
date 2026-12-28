@@ -322,3 +322,21 @@ paths the original 5 tests observed; the full fix record, remaining findings
 (F-2..F-12) and post-fix verification live in the Stage A addendum of
 `docs/evidence/phase-3/phase-3-summary.md` and
 `artifacts/orchestration/reviews/stageA-watchdog-round1.md`.
+
+---
+
+## Stage A closeout note (2026-12-28, campaign kickoff session)
+
+`scripts/run_phase2_corpus.py` is now **expectation-gated**:
+`tests/ir_lowering/phase2-expectations.json` records the documented Phase 2
+steady state per file (13 pass / 16 clean-reject, with the expected first
+diagnostic code for each reject). The runner exits 0 iff every file matches its
+expectation — any deviation (new pass, new reject, changed diagnostic code,
+crash, or an emit_ir failure, which is always a Phase 1 regression since all 29
+corpus files are Phase-1-positive) exits 1. The runner is wired into ctest as
+`phase2-corpus` (with `phase3-corpus` alongside it); ctest 12/12 passed after
+the Stage A closeout changes, with per-file status and diagnostic codes
+identical to the pre-change baseline. Middle-end changes in the same session
+(N-1 header exemption canonicalization, N-2 dynamic IO-root counting
+LOOM-MID-043, unordered/ord fcmp De Morgan chains) are recorded in the Stage A
+closeout addendum of `docs/evidence/phase-3/phase-3-summary.md`.

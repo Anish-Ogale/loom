@@ -349,6 +349,61 @@ end
     CHECK(Found120);
   }
 
+  // --- Test 17 (Watchdog N-4, Stage A closeout 2026-12-28): node
+  // InputWires/OutputWires must agree with the wire Producer/Consumer
+  // annotations (LOOM-VER-070..075). Both disagreement directions are
+  // fixtures: (a) a node lists a wire as input while the wire's consumer
+  // annotation names a different node; (b) a wire's consumer annotation
+  // names a node that does not list the wire as input. ---
+  {
+    // (a) node 3 lists wire 0 as an extra input; wire 0's annotation still
+    // says consumer node 2 -> LOOM-VER-071.
+    std::string Text = R"(loom-net-ir v1
+function "main" "test.cpp:1:1" effect "pure"
+  params i32
+  returns i32
+  node 0 @inet.arg : i32 in [] out [0] loc "test.cpp:1:1"
+  node 1 @inet.const : i32 in [] out [1] loc "test.cpp:2:3"
+  node 2 @inet.op : i32 op vi:n32:add in [0,1] out [2] loc "test.cpp:2:3"
+  node 3 @inet.ret : i32 in [2,0] out [] loc "test.cpp:3:3"
+  wire 0 : i32 from 0:0 to 2:0
+  wire 1 : i32 from 1:0 to 2:1
+  wire 2 : i32 from 2:0 to 3:0
+end
+)";
+    VerifierResult R = verifyNetIRText(Text);
+    CHECK(!R.Valid);
+    bool Found071 = false;
+    for (const auto &D : R.Diags)
+      if (D.Code == "LOOM-VER-071")
+        Found071 = true;
+    CHECK(Found071);
+  }
+  {
+    // (b) wire 2's consumer annotation says node 2, but node 2 does not
+    // list wire 2 as input (node 3 does) -> LOOM-VER-074 (and -071).
+    std::string Text = R"(loom-net-ir v1
+function "main" "test.cpp:1:1" effect "pure"
+  params i32
+  returns i32
+  node 0 @inet.arg : i32 in [] out [0] loc "test.cpp:1:1"
+  node 1 @inet.const : i32 in [] out [1] loc "test.cpp:2:3"
+  node 2 @inet.op : i32 op vi:n32:add in [0,1] out [2] loc "test.cpp:2:3"
+  node 3 @inet.ret : i32 in [2] out [] loc "test.cpp:3:3"
+  wire 0 : i32 from 0:0 to 2:0
+  wire 1 : i32 from 1:0 to 2:1
+  wire 2 : i32 from 2:0 to 2:0
+end
+)";
+    VerifierResult R = verifyNetIRText(Text);
+    CHECK(!R.Valid);
+    bool Found074 = false;
+    for (const auto &D : R.Diags)
+      if (D.Code == "LOOM-VER-074")
+        Found074 = true;
+    CHECK(Found074);
+  }
+
   std::cout << "netir_verifier_test: ALL PASS\n";
   return 0;
 }
