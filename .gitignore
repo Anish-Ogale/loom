@@ -1,3 +1,6 @@
 # Raw artifacts and local build directories; accepted records in docs/evidence/ remain tracked.
 artifacts/
 build-*/
+
+# Pinned IVM/vine build outputs (submodule sibling target dir)
+third_party/target/
