@@ -331,7 +331,8 @@ end
   }
 
   // --- Test 16 (Watchdog N-5): node kinds not representable in v1 lowering
-  // (Branch here) are rejected with LOOM-VER-120 ---
+  // (Loop here; Branch is now supported in Stage B Core 2) are rejected
+  // with LOOM-VER-120 ---
   {
     std::string Text = R"(loom-net-ir v1
 function "_Z4demov" "repro.cpp:1:1" effect "effectful" hasio true
@@ -339,7 +340,7 @@ function "_Z4demov" "repro.cpp:1:1" effect "effectful" hasio true
   returns 
   node 0 @inet.io_start : IoToken in [] out [0] loc "repro.cpp:2:1"
   node 1 @inet.io_finish : IoToken in [0] out [] loc "repro.cpp:3:1"
-  node 2 @inet.branch : bool in [] out [1] loc "repro.cpp:4:1"
+  node 2 @inet.loop : bool in [] out [1] loc "repro.cpp:4:1"
   node 3 @inet.ret : bool in [] out [] loc "repro.cpp:5:1"
   wire 0 : IoToken from 0:0 to 1:0
   wire 1 : bool from 2:0 to 3:0
@@ -517,6 +518,334 @@ end
       if (D.Code == "LOOM-VER-123")
         Found123 = true;
     CHECK(Found123);
+  }
+
+  // --- Test 21 (Stage B Core 2): valid Branch node passes all checks ---
+  {
+    std::string Text = R"(loom-net-ir v1
+function "parent.regionE" "t.cpp:1:1" effect "pure" hasio false
+  params i32
+  returns i32
+  node 0 @inet.arg : i32 in [] out [0] loc "t.cpp:1:1"
+  node 1 @inet.ret : i32 in [0] out [] loc "t.cpp:2:3"
+  wire 0 : i32 from 0:0 to 1:0
+end
+function "parent.regionT" "t.cpp:5:1" effect "pure" hasio false
+  params i32
+  returns i32
+  node 0 @inet.arg : i32 in [] out [0] loc "t.cpp:5:1"
+  node 1 @inet.ret : i32 in [0] out [] loc "t.cpp:6:3"
+  wire 0 : i32 from 0:0 to 1:0
+end
+function "parent" "t.cpp:10:1" effect "pure" hasio false
+  params bool i32
+  returns i32
+  node 0 @inet.arg : bool in [] out [0] loc "t.cpp:10:1"
+  node 1 @inet.arg : i32 in [] out [1] loc "t.cpp:10:1"
+  node 2 @inet.branch : i32 in [0,1] out [2] subnets ["parent.regionE","parent.regionT"] loc "t.cpp:11:3"
+  node 3 @inet.ret : i32 in [2] out [] loc "t.cpp:12:3"
+  wire 0 : bool from 0:0 to 2:0
+  wire 1 : i32 from 1:0 to 2:1
+  wire 2 : i32 from 2:0 to 3:0
+end
+)";
+    VerifierResult R = verifyNetIRText(Text);
+    if (!R.Valid) {
+      std::cerr << "FAIL: valid Branch module rejected:\n";
+      for (const auto &D : R.Diags)
+        std::cerr << "  " << D.str() << "\n";
+      return 1;
+    }
+  }
+
+  // --- Test 22 (Stage B Core 2): unresolved subnet name -> LOOM-VER-130 ---
+  {
+    std::string Text = R"(loom-net-ir v1
+function "parent" "t.cpp:10:1" effect "pure" hasio false
+  params bool i32
+  returns i32
+  node 0 @inet.arg : bool in [] out [0] loc "t.cpp:10:1"
+  node 1 @inet.arg : i32 in [] out [1] loc "t.cpp:10:1"
+  node 2 @inet.branch : i32 in [0,1] out [2] subnets ["nonexistent.else","nonexistent.then"] loc "t.cpp:11:3"
+  node 3 @inet.ret : i32 in [2] out [] loc "t.cpp:12:3"
+  wire 0 : bool from 0:0 to 2:0
+  wire 1 : i32 from 1:0 to 2:1
+  wire 2 : i32 from 2:0 to 3:0
+end
+)";
+    VerifierResult R = verifyNetIRText(Text);
+    CHECK(!R.Valid);
+    bool Found130 = false;
+    for (const auto &D : R.Diags)
+      if (D.Code == "LOOM-VER-130")
+        Found130 = true;
+    CHECK(Found130);
+  }
+
+  // --- Test 23 (Stage B Core 2): arity mismatch -> LOOM-VER-131 ---
+  {
+    // Branch has 3 input wires but arms only take 1 param (expect 1+1=2)
+    std::string Text = R"(loom-net-ir v1
+function "parent.regionE" "t.cpp:1:1" effect "pure" hasio false
+  params i32
+  returns i32
+  node 0 @inet.arg : i32 in [] out [0] loc "t.cpp:1:1"
+  node 1 @inet.ret : i32 in [0] out [] loc "t.cpp:2:3"
+  wire 0 : i32 from 0:0 to 1:0
+end
+function "parent.regionT" "t.cpp:5:1" effect "pure" hasio false
+  params i32
+  returns i32
+  node 0 @inet.arg : i32 in [] out [0] loc "t.cpp:5:1"
+  node 1 @inet.ret : i32 in [0] out [] loc "t.cpp:6:3"
+  wire 0 : i32 from 0:0 to 1:0
+end
+function "parent" "t.cpp:10:1" effect "pure" hasio false
+  params bool i32 i32
+  returns i32
+  node 0 @inet.arg : bool in [] out [0] loc "t.cpp:10:1"
+  node 1 @inet.arg : i32 in [] out [1] loc "t.cpp:10:1"
+  node 2 @inet.arg : i32 in [] out [2] loc "t.cpp:10:1"
+  node 3 @inet.branch : i32 in [0,1,2] out [3] subnets ["parent.regionE","parent.regionT"] loc "t.cpp:11:3"
+  node 4 @inet.ret : i32 in [3] out [] loc "t.cpp:12:3"
+  wire 0 : bool from 0:0 to 3:0
+  wire 1 : i32 from 1:0 to 3:1
+  wire 2 : i32 from 2:0 to 3:2
+  wire 3 : i32 from 3:0 to 4:0
+end
+)";
+    VerifierResult R = verifyNetIRText(Text);
+    CHECK(!R.Valid);
+    bool Found131 = false;
+    for (const auto &D : R.Diags)
+      if (D.Code == "LOOM-VER-131")
+        Found131 = true;
+    CHECK(Found131);
+  }
+
+  // --- Test 24 (Stage B Core 2): shape mismatch between arms -> LOOM-VER-132 ---
+  {
+    // else arm takes i32 param, then arm takes i32+i32 params
+    std::string Text = R"(loom-net-ir v1
+function "parent.regionE" "t.cpp:1:1" effect "pure" hasio false
+  params i32
+  returns i32
+  node 0 @inet.arg : i32 in [] out [0] loc "t.cpp:1:1"
+  node 1 @inet.ret : i32 in [0] out [] loc "t.cpp:2:3"
+  wire 0 : i32 from 0:0 to 1:0
+end
+function "parent.regionT" "t.cpp:5:1" effect "pure" hasio false
+  params i32 i32
+  returns i32
+  node 0 @inet.arg : i32 in [] out [0] loc "t.cpp:5:1"
+  node 1 @inet.arg : i32 in [] out [1] loc "t.cpp:5:1"
+  node 2 @inet.ret : i32 in [0] out [] loc "t.cpp:6:3"
+  wire 0 : i32 from 0:0 to 2:0
+  wire 1 : i32 from 1:0 to 4294967295:0
+end
+function "parent" "t.cpp:10:1" effect "pure" hasio false
+  params bool i32
+  returns i32
+  node 0 @inet.arg : bool in [] out [0] loc "t.cpp:10:1"
+  node 1 @inet.arg : i32 in [] out [1] loc "t.cpp:10:1"
+  node 2 @inet.branch : i32 in [0,1] out [2] subnets ["parent.regionE","parent.regionT"] loc "t.cpp:11:3"
+  node 3 @inet.ret : i32 in [2] out [] loc "t.cpp:12:3"
+  wire 0 : bool from 0:0 to 2:0
+  wire 1 : i32 from 1:0 to 2:1
+  wire 2 : i32 from 2:0 to 3:0
+end
+)";
+    VerifierResult R = verifyNetIRText(Text);
+    CHECK(!R.Valid);
+    bool Found132 = false;
+    for (const auto &D : R.Diags)
+      if (D.Code == "LOOM-VER-132")
+        Found132 = true;
+    CHECK(Found132);
+  }
+
+  // --- Test 25 (Stage B Core 2): condition wire not Bool -> LOOM-VER-133 ---
+  {
+    std::string Text = R"(loom-net-ir v1
+function "parent.regionE" "t.cpp:1:1" effect "pure" hasio false
+  params i32
+  returns i32
+  node 0 @inet.arg : i32 in [] out [0] loc "t.cpp:1:1"
+  node 1 @inet.ret : i32 in [0] out [] loc "t.cpp:2:3"
+  wire 0 : i32 from 0:0 to 1:0
+end
+function "parent.regionT" "t.cpp:5:1" effect "pure" hasio false
+  params i32
+  returns i32
+  node 0 @inet.arg : i32 in [] out [0] loc "t.cpp:5:1"
+  node 1 @inet.ret : i32 in [0] out [] loc "t.cpp:6:3"
+  wire 0 : i32 from 0:0 to 1:0
+end
+function "parent" "t.cpp:10:1" effect "pure" hasio false
+  params i32 i32
+  returns i32
+  node 0 @inet.arg : i32 in [] out [0] loc "t.cpp:10:1"
+  node 1 @inet.arg : i32 in [] out [1] loc "t.cpp:10:1"
+  node 2 @inet.branch : i32 in [0,1] out [2] subnets ["parent.regionE","parent.regionT"] loc "t.cpp:11:3"
+  node 3 @inet.ret : i32 in [2] out [] loc "t.cpp:12:3"
+  wire 0 : i32 from 0:0 to 2:0
+  wire 1 : i32 from 1:0 to 2:1
+  wire 2 : i32 from 2:0 to 3:0
+end
+)";
+    VerifierResult R = verifyNetIRText(Text);
+    CHECK(!R.Valid);
+    bool Found133 = false;
+    for (const auto &D : R.Diags)
+      if (D.Code == "LOOM-VER-133")
+        Found133 = true;
+    CHECK(Found133);
+  }
+
+  // --- Test 26 (Watchdog F3): arm HasIO mismatch -> LOOM-VER-134 ---
+  {
+    std::string Text = R"(loom-net-ir v1
+function "probe_parent" "t.cpp:1:1" effect "effectful" hasio true
+  params bool i32
+  returns i32
+  node 0 @inet.arg : bool in [] out [0] loc "t.cpp:1:1"
+  node 1 @inet.arg : i32 in [] out [1] loc "t.cpp:1:1"
+  node 2 @inet.io_start : IoToken in [] out [3] loc "t.cpp:2:1"
+  node 3 @inet.branch : i32 in [0,1] out [2] subnets ["probe_else","probe_then"] loc "t.cpp:2:3"
+  node 4 @inet.io_finish : IoToken in [3] out [] loc "t.cpp:4:1"
+  node 5 @inet.ret : i32 in [2] out [] loc "t.cpp:5:3"
+  wire 0 : bool from 0:0 to 3:0
+  wire 1 : i32 from 1:0 to 3:1
+  wire 2 : i32 from 3:0 to 5:0
+  wire 3 : IoToken from 2:0 to 4:0
+end
+function "probe_else" "t.cpp:10:1" effect "pure" hasio false
+  params i32
+  returns i32
+  node 0 @inet.arg : i32 in [] out [0] loc "t.cpp:10:1"
+  node 1 @inet.ret : i32 in [0] out [] loc "t.cpp:11:3"
+  wire 0 : i32 from 0:0 to 1:0
+end
+function "probe_then" "t.cpp:20:1" effect "effectful" hasio true
+  params i32
+  returns i32
+  node 0 @inet.arg : i32 in [] out [0] loc "t.cpp:20:1"
+  node 1 @inet.io_start : IoToken in [] out [1] loc "t.cpp:21:3"
+  node 2 @inet.io_finish : IoToken in [1] out [] loc "t.cpp:22:3"
+  node 3 @inet.ret : i32 in [0] out [] loc "t.cpp:23:3"
+  wire 0 : i32 from 0:0 to 3:0
+  wire 1 : IoToken from 1:0 to 2:0
+end
+)";
+    VerifierResult R = verifyNetIRText(Text);
+    CHECK(!R.Valid);
+    bool Found134 = false;
+    for (const auto &D : R.Diags)
+      if (D.Code == "LOOM-VER-134")
+        Found134 = true;
+    CHECK(Found134);
+  }
+
+  // --- Test 27 (Watchdog F5): wire type != arm param type -> LOOM-VER-135 ---
+  {
+    std::string Text = R"(loom-net-ir v1
+function "probe_else" "t.cpp:10:1" effect "pure" hasio false
+  params i32
+  returns i32
+  node 0 @inet.arg : i32 in [] out [0] loc "t.cpp:10:1"
+  node 1 @inet.ret : i32 in [0] out [] loc "t.cpp:11:3"
+  wire 0 : i32 from 0:0 to 1:0
+end
+function "probe_then" "t.cpp:20:1" effect "pure" hasio false
+  params i32
+  returns i32
+  node 0 @inet.arg : i32 in [] out [0] loc "t.cpp:20:1"
+  node 1 @inet.ret : i32 in [0] out [] loc "t.cpp:21:3"
+  wire 0 : i32 from 0:0 to 1:0
+end
+function "probe_parent" "t.cpp:1:1" effect "pure" hasio false
+  params bool i32
+  returns i32
+  node 0 @inet.arg : bool in [] out [0] loc "t.cpp:1:1"
+  node 1 @inet.arg : i32 in [] out [1] loc "t.cpp:1:1"
+  node 2 @inet.branch : i32 in [0,1] out [2] subnets ["probe_else","probe_then"] loc "t.cpp:2:3"
+  node 3 @inet.ret : i32 in [2] out [] loc "t.cpp:3:3"
+  wire 0 : bool from 0:0 to 2:0
+  wire 1 : f32 from 1:0 to 2:1
+  wire 2 : i32 from 2:0 to 3:0
+end
+)";
+    VerifierResult R = verifyNetIRText(Text);
+    CHECK(!R.Valid);
+    bool Found135 = false;
+    for (const auto &D : R.Diags)
+      if (D.Code == "LOOM-VER-135")
+        Found135 = true;
+    CHECK(Found135);
+  }
+
+  // --- Test 28 (Watchdog F6): bool const with value 2 -> LOOM-VER-112 ---
+  {
+    std::string Text = R"(loom-net-ir v1
+function "probe" "t.cpp:1:1" effect "pure" hasio false
+  params
+  returns bool
+  node 0 @inet.const : bool value 2 in [] out [0] loc "t.cpp:2:3"
+  node 1 @inet.ret : bool in [0] out [] loc "t.cpp:3:3"
+  wire 0 : bool from 0:0 to 1:0
+end
+)";
+    VerifierResult R = verifyNetIRText(Text);
+    CHECK(!R.Valid);
+    bool Found112 = false;
+    for (const auto &D : R.Diags)
+      if (D.Code == "LOOM-VER-112")
+        Found112 = true;
+    CHECK(Found112);
+  }
+
+  // --- Test 29 (Watchdog F7): strict parseStringList ---
+  // Missing comma between elements must fail parse.
+  {
+    std::string Text = R"(loom-net-ir v1
+function "probe" "t.cpp:1:1" effect "pure" hasio false
+  params bool
+  returns i32
+  node 0 @inet.arg : bool in [] out [0] loc "t.cpp:1:1"
+  node 1 @inet.branch : i32 in [0] out [1] subnets ["a" "b"] loc "t.cpp:2:3"
+  node 2 @inet.ret : i32 in [1] out [] loc "t.cpp:3:3"
+  wire 0 : bool from 0:0 to 1:0
+  wire 1 : i32 from 1:0 to 2:0
+end
+)";
+    VerifierResult R = verifyNetIRText(Text);
+    CHECK(!R.Valid);
+    bool FoundParse = false;
+    for (const auto &D : R.Diags)
+      if (D.Code == "LOOM-VER-090")
+        FoundParse = true;
+    CHECK(FoundParse);
+  }
+  // Trailing comma must fail parse.
+  {
+    std::string Text = R"(loom-net-ir v1
+function "probe" "t.cpp:1:1" effect "pure" hasio false
+  params bool
+  returns i32
+  node 0 @inet.arg : bool in [] out [0] loc "t.cpp:1:1"
+  node 1 @inet.branch : i32 in [0] out [1] subnets ["a","b",] loc "t.cpp:2:3"
+  node 2 @inet.ret : i32 in [1] out [] loc "t.cpp:3:3"
+  wire 0 : bool from 0:0 to 1:0
+  wire 1 : i32 from 1:0 to 2:0
+end
+)";
+    VerifierResult R = verifyNetIRText(Text);
+    CHECK(!R.Valid);
+    bool FoundParse = false;
+    for (const auto &D : R.Diags)
+      if (D.Code == "LOOM-VER-090")
+        FoundParse = true;
+    CHECK(FoundParse);
   }
 
   std::cout << "netir_verifier_test: ALL PASS\n";

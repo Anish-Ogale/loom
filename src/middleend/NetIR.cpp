@@ -467,7 +467,7 @@ std::string NetModule::serialize() const {
         for (size_t I = 0; I < N->SubNets.size(); ++I) {
           if (I)
             OS << ",";
-          OS << N->SubNets[I];
+          OS << "\"" << escape(N->SubNets[I]) << "\"";
         }
         OS << "]";
       }
@@ -668,6 +668,50 @@ bool parseWireList(std::string_view &Text, std::vector<std::uint32_t> &Out) {
   return true;
 }
 
+bool parseStringList(std::string_view &Text, std::vector<std::string> &Out) {
+  // Format: ["nameA","nameB"] or [] — strict: commas required between
+  // elements, no trailing comma (Watchdog F7).
+  while (!Text.empty() && (Text.front() == ' ' || Text.front() == '\t'))
+    Text.remove_prefix(1);
+  if (Text.empty() || Text.front() != '[')
+    return false;
+  Text.remove_prefix(1);
+  Out.clear();
+  // Skip whitespace after '['.
+  while (!Text.empty() && (Text.front() == ' ' || Text.front() == '\t'))
+    Text.remove_prefix(1);
+  // Empty list: []
+  if (!Text.empty() && Text.front() == ']') {
+    Text.remove_prefix(1);
+    return true;
+  }
+  // Parse first element (must be a quoted string).
+  while (true) {
+    std::string S;
+    if (!parseQuoted(Text, S))
+      return false;
+    Out.push_back(std::move(S));
+    // Skip whitespace after the quoted string.
+    while (!Text.empty() && (Text.front() == ' ' || Text.front() == '\t'))
+      Text.remove_prefix(1);
+    if (Text.empty())
+      return false;
+    if (Text.front() == ']') {
+      Text.remove_prefix(1);
+      return true;
+    }
+    if (Text.front() != ',')
+      return false; // strict: comma required between elements
+    Text.remove_prefix(1); // consume ','
+    // Skip whitespace after ','.
+    while (!Text.empty() && (Text.front() == ' ' || Text.front() == '\t'))
+      Text.remove_prefix(1);
+    // After a comma, another quoted string must follow (no trailing comma).
+    if (Text.empty() || Text.front() == ']')
+      return false; // strict: no trailing comma
+  }
+}
+
 } // namespace
 
 bool NetModule::parse(std::string_view Text, NetModule &Out, std::string &Error) {
@@ -859,7 +903,7 @@ bool NetModule::parse(std::string_view Text, NetModule &Out, std::string &Error)
           if (!parseWireList(Rest, N.OutputWires))
             return Fail("bad output wire list");
         } else if (Key == "subnets") {
-          if (!parseWireList(Rest, N.SubNets))
+          if (!parseStringList(Rest, N.SubNets))
             return Fail("bad subnets list");
         } else if (Key == "loc") {
           std::string LocTok;

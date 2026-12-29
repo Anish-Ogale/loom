@@ -451,6 +451,15 @@ struct Verifier {
             }
           }
         }
+        // Watchdog F6: Bool consts must be 0 or 1. A bool const with value
+        // >= 2 used as a branch index hits the ivm:branch out-of-range
+        // extrinsic error path at runtime.
+        if (N.Type.kind() == NetTypeKind::Bool && N.ConstValue > 1) {
+          error("LOOM-VER-112",
+                "bool const value " + std::to_string(N.ConstValue) +
+                " exceeds bool range (must be 0 or 1)",
+                F.QualifiedName + " node " + std::to_string(N.Id));
+        }
         if (N.Type.kind() == NetTypeKind::F32 && N.ConstValueHigh != 0) {
           error("LOOM-VER-113",
                 "f32 const must not have valuehi (high bits)",
@@ -549,11 +558,12 @@ struct Verifier {
   // --- Rule: only node kinds the v1 lowering can represent (Watchdog
   // F-11 defense-in-depth: the middle-end clean-rejects control flow and
   // aggregates before net construction, so these kinds must never appear
-  // in verified v1 net IR; the emitter rejects them only later) ---
+  // in verified v1 net IR; the emitter rejects them only later).
+  // Branch is now supported (Stage B Core 2: if/else diamond lowering);
+  // Loop and aggregate kinds remain rejected. ---
   void checkSupportedNodeKinds(const NetFunction &F) {
     for (const NetNode &N : F.Nodes) {
       switch (N.Kind) {
-      case NetNodeKind::Branch:
       case NetNodeKind::Loop:
       case NetNodeKind::MakeAggregate:
       case NetNodeKind::ProjectField:
@@ -570,6 +580,157 @@ struct Verifier {
         break;
       default:
         break;
+      }
+    }
+  }
+
+  // --- Rule: Branch node well-formedness (Stage B Core 2) ---
+  // A Branch node represents an if/else diamond with two arm sub-nets.
+  // SubNets[0] = else arm, SubNets[1] = then arm (Vine swap order).
+  // Checks:
+  //   LOOM-VER-130: each SubNets name must resolve to a function in the module
+  //   LOOM-VER-131: Branch must have exactly 2 SubNets; InputWires count must
+  //                 equal 1 (condition) + arm.ParamTypes.size(); OutputWires
+  //                 count must equal arm.ReturnTypes.size()
+  //   LOOM-VER-132: both arms must have identical ParamTypes and ReturnTypes
+  //                 (shape equality)
+  //   LOOM-VER-133: condition input wire (InputWires[0]) type must be Bool
+  //   LOOM-VER-134: both arms must have identical HasIO markings (Watchdog F3)
+  //   LOOM-VER-135: wire types must match arm signature types (Watchdog F5)
+  void checkBranchWellFormedness(const NetModule &M) {
+    for (const NetFunction &F : M.Functions) {
+      // Build wire id -> type map for this function
+      std::map<std::uint32_t, const NetWire *> Wires;
+      for (const NetWire &W : F.Wires)
+        Wires[W.Id] = &W;
+
+      for (const NetNode &N : F.Nodes) {
+        if (N.Kind != NetNodeKind::Branch)
+          continue;
+
+        const std::string Ctx = F.QualifiedName + " node " + std::to_string(N.Id);
+
+        // LOOM-VER-131: exactly 2 subnets
+        if (N.SubNets.size() != 2) {
+          error("LOOM-VER-131",
+                "Branch node must have exactly 2 subnets [else, then], got " +
+                    std::to_string(N.SubNets.size()),
+                Ctx);
+          continue;
+        }
+
+        // LOOM-VER-130: each subnet name must resolve
+        const NetFunction *ElseArm = M.findFunction(N.SubNets[0]);
+        const NetFunction *ThenArm = M.findFunction(N.SubNets[1]);
+        if (!ElseArm) {
+          error("LOOM-VER-130",
+                "Branch subnet '" + N.SubNets[0] + "' (else arm) does not "
+                "resolve to a function in the module",
+                Ctx);
+        }
+        if (!ThenArm) {
+          error("LOOM-VER-130",
+                "Branch subnet '" + N.SubNets[1] + "' (then arm) does not "
+                "resolve to a function in the module",
+                Ctx);
+        }
+        if (!ElseArm || !ThenArm)
+          continue;
+
+        // LOOM-VER-132: shape equality between arms
+        if (ElseArm->ParamTypes != ThenArm->ParamTypes) {
+          error("LOOM-VER-132",
+                "Branch arms have mismatched ParamTypes: else=" +
+                    std::to_string(ElseArm->ParamTypes.size()) + " params, then=" +
+                    std::to_string(ThenArm->ParamTypes.size()) + " params",
+                Ctx);
+        }
+        if (ElseArm->ReturnTypes != ThenArm->ReturnTypes) {
+          error("LOOM-VER-132",
+                "Branch arms have mismatched ReturnTypes: else=" +
+                    std::to_string(ElseArm->ReturnTypes.size()) + " returns, then=" +
+                    std::to_string(ThenArm->ReturnTypes.size()) + " returns",
+                Ctx);
+        }
+
+        // LOOM-VER-134 (Watchdog F3): arm HasIO equality. The emitter keys
+        // the CTX_TREE IO slot on ArmKeepIO = HasIO || is-entry; mismatched
+        // HasIO between arms means the emitter's LOOM-BE-092 KeepIO check
+        // would fire. Catch it here at verification time.
+        if (ElseArm->HasIO != ThenArm->HasIO) {
+          error("LOOM-VER-134",
+                "Branch arms have mismatched HasIO markings: else('" +
+                    N.SubNets[0] + "')=" +
+                    std::string(ElseArm->HasIO ? "true" : "false") + ", then('" +
+                    N.SubNets[1] + "')=" +
+                    std::string(ThenArm->HasIO ? "true" : "false"),
+                Ctx);
+        }
+
+        // LOOM-VER-131: arity checks
+        const size_t ExpectedInputs = 1 + ElseArm->ParamTypes.size();
+        if (N.InputWires.size() != ExpectedInputs) {
+          error("LOOM-VER-131",
+                "Branch InputWires count " + std::to_string(N.InputWires.size()) +
+                    " != 1 (condition) + " + std::to_string(ElseArm->ParamTypes.size()) +
+                    " (arm params) = " + std::to_string(ExpectedInputs),
+                Ctx);
+        }
+        const size_t ExpectedOutputs = ElseArm->ReturnTypes.size();
+        if (N.OutputWires.size() != ExpectedOutputs) {
+          error("LOOM-VER-131",
+                "Branch OutputWires count " + std::to_string(N.OutputWires.size()) +
+                    " != arm ReturnTypes count " + std::to_string(ExpectedOutputs),
+                Ctx);
+        }
+
+        // LOOM-VER-133: condition wire type must be Bool
+        if (!N.InputWires.empty()) {
+          auto It = Wires.find(N.InputWires[0]);
+          if (It != Wires.end()) {
+            if (It->second->Type.kind() != NetTypeKind::Bool) {
+              error("LOOM-VER-133",
+                    "Branch condition wire " + std::to_string(N.InputWires[0]) +
+                        " has type " + It->second->Type.str() + ", expected bool",
+                    Ctx);
+            }
+          }
+        }
+
+        // LOOM-VER-135 (Watchdog F5): wire types must match arm signature
+        // types. InputWires[1+i] must match ParamTypes[i]; OutputWires[i]
+        // must match ReturnTypes[i]. (Counts are checked by VER-131 above;
+        // only compare when counts are sufficient to avoid spurious errors.)
+        for (size_t I = 0; I < ElseArm->ParamTypes.size() &&
+                            I + 1 < N.InputWires.size();
+             ++I) {
+          auto It = Wires.find(N.InputWires[I + 1]);
+          if (It != Wires.end() &&
+              It->second->Type != ElseArm->ParamTypes[I]) {
+            error("LOOM-VER-135",
+                  "Branch live-in wire " + std::to_string(N.InputWires[I + 1]) +
+                      " (slot " + std::to_string(I) + ") has type " +
+                      It->second->Type.str() + " but arm param " +
+                      std::to_string(I) + " has type " +
+                      ElseArm->ParamTypes[I].str(),
+                  Ctx);
+          }
+        }
+        for (size_t I = 0; I < ElseArm->ReturnTypes.size() &&
+                            I < N.OutputWires.size();
+             ++I) {
+          auto It = Wires.find(N.OutputWires[I]);
+          if (It != Wires.end() &&
+              It->second->Type != ElseArm->ReturnTypes[I]) {
+            error("LOOM-VER-135",
+                  "Branch live-out wire " + std::to_string(N.OutputWires[I]) +
+                      " (slot " + std::to_string(I) + ") has type " +
+                      It->second->Type.str() + " but arm return " +
+                      std::to_string(I) + " has type " +
+                      ElseArm->ReturnTypes[I].str(),
+                  Ctx);
+          }
+        }
       }
     }
   }
@@ -658,6 +819,19 @@ struct Verifier {
           for (std::uint32_t Wid : N.OutputWires)
             CheckTokWire(Wid, "output");
         }
+        // Watchdog F2: Branch SubNets edges must be visible to the VER-122
+        // fixed-point. A Branch node's arm sub-nets are continuation nets
+        // executed conditionally — IO occurring only inside an arm still
+        // makes the parent IO-bearing (the selected arm's IO executes).
+        // Without these edges: (a) pure parent + IO arms verifies VALID but
+        // the emitter rejects LOOM-BE-081; (b) hasio-true parent whose IO
+        // occurs only inside arms false-rejects with VER-122.
+        if (N.Kind == NetNodeKind::Branch) {
+          for (const std::string &SubnetName : N.SubNets) {
+            if (!SubnetName.empty())
+              CallGraph[F.QualifiedName].insert(SubnetName);
+          }
+        }
       }
       Expected[F.QualifiedName] = Direct;
     }
@@ -739,6 +913,7 @@ VerifierResult verifyNetModule(const NetModule &M) {
   }
   V.checkDeterminism(M);
   V.checkIOEffectMarking(M);
+  V.checkBranchWellFormedness(M);
   V.Result.Valid = V.Result.Diags.empty();
   return V.Result;
 }

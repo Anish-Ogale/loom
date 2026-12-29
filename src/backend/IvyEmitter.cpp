@@ -412,7 +412,151 @@ struct NetEmitter {
         CurIO = NextIO;
       return true;
     }
-    case NetNodeKind::Branch:
+    case NetNodeKind::Branch: {
+      // Stage B Core 2: if/else diamond via ivm:branch.
+      // Emission pattern (pinned Vine ifexpr.iv reference):
+      //   condWire = ivm:ext:merge[ivm:branch](ivm:branch[:loom:ELSE,:loom:THEN] CTX_TREE)
+      // Where:
+      // - condWire = W(N.InputWires[0]) — the condition, connects to pri port (index)
+      // - SubNets[0] = else arm, SubNets[1] = then arm (Vine swap order: index=0→else, 1→then)
+      // - CTX_TREE = chainSlots over [IO pair? (if ArmKeepIO)] + live-in wires
+      //   (N.InputWires[1..]) + buildTree(live-out wires = N.OutputWires)
+      // - CTX_TREE shape must EXACTLY match each arm sub-net's emitted interface
+      //   (^ = chainSlots(...)) — same invariant as Call graft mirror trees.
+      //   The IO slot keys on ArmKeepIO = HasIO || is-entry (NOT HasIO alone),
+      //   mirroring the Call path's CalleeKeepIO (Watchdog F1).
+      if (N.SubNets.size() != 2)
+        return fail("LOOM-BE-091",
+                    "Branch must have exactly 2 subnets [else, then], got " +
+                        std::to_string(N.SubNets.size()));
+      const NetFunction *ElseArm = M.findFunction(N.SubNets[0]);
+      const NetFunction *ThenArm = M.findFunction(N.SubNets[1]);
+      if (!ElseArm)
+        return fail("LOOM-BE-090",
+                    "branch else subnet '" + N.SubNets[0] + "' not found in module");
+      if (!ThenArm)
+        return fail("LOOM-BE-090",
+                    "branch then subnet '" + N.SubNets[1] + "' not found in module");
+      // Shape equality (R3): both arms must have identical interface shapes.
+      if (ElseArm->ParamTypes != ThenArm->ParamTypes ||
+          ElseArm->ReturnTypes != ThenArm->ReturnTypes)
+        return fail("LOOM-BE-092",
+                    "branch arms '" + N.SubNets[0] + "' and '" + N.SubNets[1] +
+                        "' have mismatched interface shapes (ParamTypes or "
+                        "ReturnTypes differ)");
+      // HasIO equality (Watchdog N1): defense-in-depth on the emitter-only
+      // path (bypassing the verifier). ArmHasIO keys on ElseArm->HasIO below;
+      // if HasIO differs between arms while KeepIO matches (e.g. pure entry
+      // else-arm + IO non-entry then-arm, both KeepIO=true), the CTX_TREE
+      // shape would be wrong for one arm → runtime vicious circle. The
+      // verifier's VER-134 catches this on the verified path; this check
+      // independently rejects on the emitter-only path. Order-independent:
+      // both (else=pure,then=IO) and (else=IO,then=pure) are rejected.
+      if (ElseArm->HasIO != ThenArm->HasIO)
+        return fail("LOOM-BE-092",
+                    "branch arms '" + N.SubNets[0] + "' and '" + N.SubNets[1] +
+                        "' have mismatched HasIO markings: else=" +
+                        std::string(ElseArm->HasIO ? "true" : "false") +
+                        ", then=" +
+                        std::string(ThenArm->HasIO ? "true" : "false"));
+      // KeepIO equality (Watchdog F1): the CTX_TREE IO slot keys on
+      // ArmKeepIO = HasIO || is-entry — the same condition that shaped each
+      // arm's own emitted interface. Both arms must agree on KeepIO, not
+      // just HasIO (a pure designated entry arm keeps the IO pair slot while
+      // a pure non-entry arm does not).
+      const bool ElseKeepIO =
+          ElseArm->HasIO ||
+          (!EntryName.empty() && N.SubNets[0] == EntryName);
+      const bool ThenKeepIO =
+          ThenArm->HasIO ||
+          (!EntryName.empty() && N.SubNets[1] == EntryName);
+      if (ElseKeepIO != ThenKeepIO)
+        return fail("LOOM-BE-092",
+                    "branch arms '" + N.SubNets[0] + "' and '" + N.SubNets[1] +
+                        "' have mismatched KeepIO (HasIO || is-entry): else=" +
+                        std::string(ElseKeepIO ? "true" : "false") + ", then=" +
+                        std::string(ThenKeepIO ? "true" : "false"));
+      const bool ArmKeepIO = ElseKeepIO;
+      const bool ArmHasIO = ElseArm->HasIO;
+      // Arity checks.
+      const size_t ExpectedInputs = 1 + ElseArm->ParamTypes.size();
+      if (N.InputWires.size() != ExpectedInputs)
+        return fail("LOOM-BE-091",
+                    "Branch InputWires count " +
+                        std::to_string(N.InputWires.size()) +
+                        " != 1 (condition) + " +
+                        std::to_string(ElseArm->ParamTypes.size()) +
+                        " (arm params) = " + std::to_string(ExpectedInputs));
+      if (N.OutputWires.size() != ElseArm->ReturnTypes.size())
+        return fail("LOOM-BE-091",
+                    "Branch OutputWires count " +
+                        std::to_string(N.OutputWires.size()) +
+                        " != arm ReturnTypes count " +
+                        std::to_string(ElseArm->ReturnTypes.size()));
+      // IoToken-typed arm params/returns are not supported (same restriction
+      // as Call nodes — token threading is an emitter convention).
+      for (const NetType &T : ElseArm->ParamTypes)
+        if (T.kind() == NetTypeKind::EffectToken)
+          return fail("LOOM-BE-033",
+                      "IoToken-typed branch arm params are not yet supported");
+      for (const NetType &T : ElseArm->ReturnTypes)
+        if (T.kind() == NetTypeKind::EffectToken)
+          return fail("LOOM-BE-033",
+                      "IoToken-typed branch arm returns are not yet supported");
+      // Build CTX_TREE matching the arm sub-net emitted interface shape.
+      // The IO slot decision mirrors the Call path exactly (Watchdog F1):
+      //   - ArmHasIO: thread the implicit IO context (caller KeepIO guaranteed
+      //     by LOOM-BE-081 below)
+      //   - ArmKeepIO && !ArmHasIO (pure designated entry as arm): mirror the
+      //     pair slot with an ISOLATED INERT pass-through pair (fresh wires +
+      //     link), do NOT advance CurIO — same as the Call path
+      //   - !ArmKeepIO: value slots only
+      std::vector<std::string> Slots;
+      std::string NextIO;
+      if (ArmHasIO) {
+        if (!KeepIO)
+          return fail("LOOM-BE-081",
+                      "pure function (hasio false, non-entry) has a Branch "
+                      "with IO-bearing arms ('" +
+                          N.SubNets[0] + "', '" + N.SubNets[1] +
+                          "'); IO-effect marking inconsistency — the "
+                          "verifier's LOOM-VER-122 must reject this module");
+        NextIO = fresh();
+        Slots.push_back("ivm:x(" + CurIO + " " + NextIO + ")");
+      } else if (ArmKeepIO) {
+        // Pure designated entry as arm: its emitted interface keeps the IO
+        // pair slot (entry default) but the arm performs no IO, so the slot
+        // is INERT — mirror it with an isolated pass-through pair (fresh
+        // wires + link) and do NOT advance the caller's context. Same
+        // pattern as the Call path's CalleeKeepIO && !HasIO case.
+        const std::string FA = fresh();
+        const std::string FB = fresh();
+        Slots.push_back("ivm:x(" + FA + " " + FB + ")");
+        Out << FA << " = " << FB << "\n";
+      }
+      // else (!ArmKeepIO): pure non-entry arm — value slots only.
+      // Live-in wires (skip condition at index 0).
+      for (size_t I = 1; I < N.InputWires.size(); ++I)
+        Slots.push_back(W(N.InputWires[I]));
+      // Live-out wires as the returns tree.
+      std::vector<std::string> ResultWires;
+      for (std::uint32_t RW : N.OutputWires)
+        ResultWires.push_back(W(RW));
+      Slots.push_back(buildTree(ResultWires));
+      const std::string CtxTree = chainSlots(Slots);
+      // Emit: condWire = ivm:ext:merge[ivm:branch](ivm:branch[:ELSE,:THEN] CTX_TREE)
+      // The condition wire connects to the pri port (index); the nilary
+      // ivm:branch node with name-children [else, then] applied to CTX_TREE
+      // forms the Branches value on aux0. The selected arm's graft links the
+      // CTX_TREE wires to the arm net's interface (Vine swap: index=0→else,
+      // index=1→then).
+      Out << W(N.InputWires[0]) << " = ivm:ext:merge[ivm:branch](ivm:branch[:loom:"
+          << ivySafeName(N.SubNets[0]) << ",:loom:"
+          << ivySafeName(N.SubNets[1]) << "] " << CtxTree << ")\n";
+      if (ArmHasIO)
+        CurIO = NextIO;
+      return true;
+    }
     case NetNodeKind::Loop:
     case NetNodeKind::MakeAggregate:
     case NetNodeKind::ProjectField:

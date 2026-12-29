@@ -440,3 +440,42 @@ Post-fix re-verification (all executed, logs in `artifacts/phase-3/stageA-closeo
 - **Round 3: PASS** (`artifacts/orchestration/reviews/stageA-closeout-watchdog-round3.md`) — both LOWs verified closed; diff-of-diffs confirms only the runner flag logic + one comment changed since round 2. **Audit chain: R1 FAIL → fixes → R2 PASS → R3 PASS. Stage A gate satisfied.** Two informational wording nits recorded (non-blocking, not fixed to preserve the audited diff).
 
 Not done this session (honest record): libc++ remains untested (carried R2-8c); N-3/N-5 were already closed before `5d9caa2`; the pre-existing VER-090 `u1` issue and the stale early table in `docs/evidence/phase-2/phase-2-summary.md` (lines ~88-101, pre-existing) are escalated not fixed; Stage B/C/D/E not started (session scope: Stage A gate stop).
+
+---
+
+## Stage B Core 2 Increment 2 addendum (2026-12-29) — S1-S4 structuring producer
+
+Base: user commit `6960fad` + uncommitted Core 2 bounded-infra diff. Scope: hand-crafted `ivm:branch` runtime smoke + middle-end S1-S4 structuring producer (acyclic if/else diamonds → NetIR Branch nodes) + differential tests. All work UNCOMMITTED pending user review. Raw logs: `artifacts/phase-3/core2-inc2/`.
+
+### Delivered
+
+**Step 1 — Hand-crafted smoke tests (ALL PASS):** `artifacts/phase-3/core2-inc2/smoke/run_smoke.py` validates the Branch consumption infrastructure end-to-end: polarity (cond=0→SubNets[0]=else, cond=1→SubNets[1]=then), f64 live-in/live-out across Branch (balanced 304/304, 368/368), print_char inside IO Branch arms (balanced 224/224), and laziness (diverging untaken arm never evaluated, terminates normally, balanced 176/176).
+
+**Step 2 — S1-S4 producer:** `FunctionStructurer` in `src/middleend/MiddleEndPipeline.cpp` (+1916/−520 lines):
+- S1: DominatorTree/PostDominatorTree diamond discovery; nested diamonds recurse; both-return diamonds handle early returns
+- S2: `<parent>.region<N>` arm sub-nets; ParamTypes=live-in union, ReturnTypes=merge phis or function returns
+- S3: Branch nodes with `SubNets=[else,then]` (Vine swap); phi merges as Branch output wires
+- S4: Per-arm δ/ε ownership (dead-on-arm live-ins erased with ε inside the arm)
+- IO threading: io_start/io_finish marker nodes define arm IO portals; asymmetric promotion (pure arm → HasIO=true); parent drops own io_start/io_finish when IO is inside arms
+- Clean rejection (LOOM-MID-079): loops, switch (when it survives cleanup), recursion, irreducible CFGs, mixed IO (IO both inside+outside arms)
+- Shared `NetFuncBuilder` refactor: flat single-BB output verified byte-identical
+
+**Step 3 — Differential tests:** 11 new phase3 tests (`diamond_{phi,nested,ioarms,asym,earlyret,elseif,f64,laziness,narrow,nested_io,purecall}.cpp`). Phase 3 corpus: **24/24 PASS** (13 pre-existing + 11 new), byte-exact vs native clang++ -O3 -ffp-contract=off, balanced, deterministic. Phase 2: `io_guarded_arms.cpp` expectation updated reject→pass (legitimate: curated cleanup normalizes its 2-case switch to a diamond; Watchdog mirror-tested all 3 functions at execution level).
+
+### Verification (all executed 2026-12-29; logs in `artifacts/phase-3/core2-inc2/final/`)
+
+| Check | Result |
+|---|---|
+| `scripts/build.sh build-w1` | exit 0, 0 warnings |
+| ctest | 12/12 passed |
+| Phase 2 expectation gate | 29/29 PASS |
+| Phase 3 differential corpus | 24/24 PASS, byte-exact, balanced, deterministic |
+| Smoke tests | ALL PASS (polarity, f64, IO arms, laziness) |
+| Watchdog audit | **PASS** — `artifacts/orchestration/reviews/core2-inc2-watchdog.md`; ~70 adversarial differential executions, no CRITICAL/HIGH findings |
+
+### Known limitations (honest record)
+
+1. **IO both inside and outside branch arms in one region** clean-rejects LOOM-MID-079 — the emitter's IO context cannot continue past an IO-arm Branch. IO must be fully inside arms or fully outside.
+2. **Phase 3 manifest tests one arg combination per test** — the checked-in gate doesn't exercise every arm. The Watchdog ran the full 36-run cross-product separately (all pass), but multi-arg manifest support is a follow-up.
+3. **Loops, multi-way switch, recursion, safe-select lowering** remain clean-rejected — future increments.
+4. **`io_guarded_arms.cpp`** pass has no checked-in phase-3 execution oracle (Phase 2 gate verifies pipeline only).

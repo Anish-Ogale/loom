@@ -380,9 +380,9 @@ struct NetNode {
   std::vector<std::uint32_t> InputWires;  ///< wire ids feeding input ports
   std::vector<std::uint32_t> OutputWires; ///< wire ids from output ports
   NetSourceLoc Loc;
-  /// For Branch: the two arm sub-net function ids (then/else).
-  /// For Loop: the body sub-net function id.
-  std::vector<std::uint32_t> SubNets;
+  /// For Branch: the two arm sub-net qualified names [else, then] (Vine swap order).
+  /// For Loop: the body sub-net qualified name.
+  std::vector<std::string> SubNets;
 };
 
 /// One wire connecting exactly two ports (architecture §6 invariant 1).

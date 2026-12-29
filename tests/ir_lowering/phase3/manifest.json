@@ -19,6 +19,61 @@
     "args_cpp": ["7u", "3u"],
     "args_ivy": ["7", "3"]
   },
+  "diamond_asym.cpp": {
+    "entry_line": 9,
+    "args_cpp": ["false", "65u"],
+    "args_ivy": ["0", "65"]
+  },
+  "diamond_earlyret.cpp": {
+    "entry_line": 16,
+    "args_cpp": ["true", "100u", "7u"],
+    "args_ivy": ["1", "100", "7"]
+  },
+  "diamond_elseif.cpp": {
+    "entry_line": 9,
+    "args_cpp": ["true", "false", "100u", "7u"],
+    "args_ivy": ["1", "0", "100", "7"]
+  },
+  "diamond_f64.cpp": {
+    "entry_line": 12,
+    "args_cpp": ["true", "2.5"],
+    "args_ivy": ["1", "0x4004000000000000"]
+  },
+  "diamond_ioarms.cpp": {
+    "entry_line": 9,
+    "args_cpp": ["false", "65u"],
+    "args_ivy": ["0", "65"]
+  },
+  "diamond_laziness.cpp": {
+    "entry_line": 10,
+    "args_cpp": ["true", "100u", "0u"],
+    "args_ivy": ["1", "100", "0"]
+  },
+  "diamond_narrow.cpp": {
+    "entry_line": 8,
+    "args_cpp": ["true", "-100", "-300"],
+    "args_ivy": ["1", "0x9C", "0xFED4"]
+  },
+  "diamond_nested.cpp": {
+    "entry_line": 8,
+    "args_cpp": ["true", "false", "100u", "7u"],
+    "args_ivy": ["1", "0", "100", "7"]
+  },
+  "diamond_nested_io.cpp": {
+    "entry_line": 11,
+    "args_cpp": ["true", "true", "90u"],
+    "args_ivy": ["1", "1", "90"]
+  },
+  "diamond_phi.cpp": {
+    "entry_line": 8,
+    "args_cpp": ["true", "100u", "7u"],
+    "args_ivy": ["1", "100", "7"]
+  },
+  "diamond_purecall.cpp": {
+    "entry_line": 13,
+    "args_cpp": ["true", "10u"],
+    "args_ivy": ["1", "10"]
+  },
   "entry_as_callee.cpp": {
     "entry_line": 22,
     "args_cpp": ["7u"],

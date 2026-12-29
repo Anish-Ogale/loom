@@ -220,6 +220,150 @@ int main() {
   }
   CHECK(SawTrue && SawFalse);
 
+  // --- Branch node with SubNets (quoted string names) round-trip ---
+  {
+    NetModule BM;
+
+    // Arm sub-nets (referenced by name from the Branch node)
+    NetFunction ElseArm;
+    ElseArm.QualifiedName = "branch_parent.regionE";
+    ElseArm.EffectSummary = "pure";
+    ElseArm.HasIO = false;
+    ElseArm.Loc = {"test.cpp", 25, 1};
+    ElseArm.ParamTypes = {NetType::n32(32, true)};
+    ElseArm.ReturnTypes = {NetType::n32(32, true)};
+    BM.Functions.push_back(ElseArm);
+
+    NetFunction ThenArm;
+    ThenArm.QualifiedName = "branch_parent.regionT";
+    ThenArm.EffectSummary = "pure";
+    ThenArm.HasIO = false;
+    ThenArm.Loc = {"test.cpp", 30, 1};
+    ThenArm.ParamTypes = {NetType::n32(32, true)};
+    ThenArm.ReturnTypes = {NetType::n32(32, true)};
+    BM.Functions.push_back(ThenArm);
+
+    // Parent function with a Branch node
+    NetFunction BF;
+    BF.QualifiedName = "branch_parent";
+    BF.EffectSummary = "pure";
+    BF.HasIO = false;
+    BF.Loc = {"test.cpp", 20, 1};
+    BF.ParamTypes = {NetType::boolean(), NetType::n32(32, true)};
+    BF.ReturnTypes = {NetType::n32(32, true)};
+
+    // node 0: Argument (condition, bool)
+    NetNode BN0;
+    BN0.Id = 0;
+    BN0.Kind = NetNodeKind::Argument;
+    BN0.Type = NetType::boolean();
+    BN0.OutputWires = {0};
+    BN0.Loc = {"test.cpp", 20, 1};
+    BF.Nodes.push_back(BN0);
+
+    // node 1: Argument (live-in value, i32)
+    NetNode BN1;
+    BN1.Id = 1;
+    BN1.Kind = NetNodeKind::Argument;
+    BN1.Type = NetType::n32(32, true);
+    BN1.OutputWires = {1};
+    BN1.Loc = {"test.cpp", 20, 1};
+    BF.Nodes.push_back(BN1);
+
+    // node 2: Branch with condition + one live-in, one live-out
+    NetNode BN2;
+    BN2.Id = 2;
+    BN2.Kind = NetNodeKind::Branch;
+    BN2.Type = NetType::n32(32, true);
+    BN2.InputWires = {0, 1};  // condition + live-in
+    BN2.OutputWires = {2};     // live-out
+    BN2.SubNets = {"branch_parent.regionE", "branch_parent.regionT"};
+    BN2.Loc = {"test.cpp", 21, 3};
+    BF.Nodes.push_back(BN2);
+
+    // node 3: return
+    NetNode BN3;
+    BN3.Id = 3;
+    BN3.Kind = NetNodeKind::Return;
+    BN3.Type = NetType::n32(32, true);
+    BN3.InputWires = {2};
+    BN3.Loc = {"test.cpp", 22, 3};
+    BF.Nodes.push_back(BN3);
+
+    NetWire BW0;
+    BW0.Id = 0;
+    BW0.Type = NetType::boolean();
+    BW0.Producer = {0, 0};
+    BW0.Consumer = {2, 0};
+    BF.Wires.push_back(BW0);
+
+    NetWire BW1;
+    BW1.Id = 1;
+    BW1.Type = NetType::n32(32, true);
+    BW1.Producer = {1, 0};
+    BW1.Consumer = {2, 1};
+    BF.Wires.push_back(BW1);
+
+    NetWire BW2;
+    BW2.Id = 2;
+    BW2.Type = NetType::n32(32, true);
+    BW2.Producer = {2, 0};
+    BW2.Consumer = {3, 0};
+    BF.Wires.push_back(BW2);
+
+    BM.Functions.push_back(BF);
+
+    std::string BS1 = BM.serialize();
+    // Verify subnets are emitted as quoted strings
+    CHECK(BS1.find("subnets [\"branch_parent.regionE\",\"branch_parent.regionT\"]") != std::string::npos);
+
+    NetModule BM2;
+    std::string BErr;
+    CHECK(NetModule::parse(BS1, BM2, BErr));
+    std::string BS2 = BM2.serialize();
+    CHECK(BS1 == BS2);
+
+    // Verify SubNets survived the round-trip as strings
+    bool FoundBranch = false;
+    for (const NetFunction &RF : BM2.Functions) {
+      if (RF.QualifiedName == "branch_parent") {
+        for (const NetNode &RN : RF.Nodes) {
+          if (RN.Kind == NetNodeKind::Branch) {
+            CHECK(RN.SubNets.size() == 2);
+            CHECK(RN.SubNets[0] == "branch_parent.regionE");
+            CHECK(RN.SubNets[1] == "branch_parent.regionT");
+            FoundBranch = true;
+          }
+        }
+      }
+    }
+    CHECK(FoundBranch);
+
+    // Verify the old bare-uint format is now rejected
+    NetModule BM3;
+    CHECK(!NetModule::parse("loom-net-ir v1\nfunction \"x\" \"-\" effect \"pure\" hasio false\n"
+                            "  params\n  returns i32\n"
+                            "  node 0 @inet.branch : i32 in [0] out [1] subnets [0,1] loc \"-\"\n"
+                            "end\n",
+                            BM3, BErr));
+
+    // Watchdog F7/N2: strict parseStringList — missing comma must fail.
+    NetModule BM4;
+    CHECK(!NetModule::parse("loom-net-ir v1\nfunction \"x\" \"-\" effect \"pure\" hasio false\n"
+                            "  params\n  returns i32\n"
+                            "  node 0 @inet.branch : i32 in [0] out [1] subnets [\"a\" \"b\"] loc \"-\"\n"
+                            "end\n",
+                            BM4, BErr));
+
+    // Watchdog F7/N2: strict parseStringList — trailing comma must fail.
+    NetModule BM5;
+    CHECK(!NetModule::parse("loom-net-ir v1\nfunction \"x\" \"-\" effect \"pure\" hasio false\n"
+                            "  params\n  returns i32\n"
+                            "  node 0 @inet.branch : i32 in [0] out [1] subnets [\"a\",\"b\",] loc \"-\"\n"
+                            "end\n",
+                            BM5, BErr));
+  }
+
   // --- Parser rejects malformed input cleanly ---
   NetModule M3;
   CHECK(!NetModule::parse("loom-net-ir v2\n", M3, Err));
