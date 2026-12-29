@@ -120,7 +120,7 @@ fork/drop, io.flush. Key facts relied on:
    semantics are identical (every consumption point legalizes explicitly);
    **differential-tested** against clang++ -O3 (`bitwise_narrow.cpp`).
    **Flagged for user review** as a possible spec-clarification item.
-2. **Implicit IO-pair threading.** Every emitted function interface starts
+2. **Implicit IO-pair threading.** **(SUPERSEDED 2026-12-28 by Stage B Core 1 — spec §6.3 pure-function interface rule; retained for historical record. Pure non-entry functions now emit zero IO ports; the middle-end IOEffectAnalysis marking (`NetFunction::HasIO`) is the single normative source, independently re-verified as LOOM-VER-121/122; the emitter's local fixpoint is deleted, and the pure-callee pass-through pair survives only as an isolated inert pair for a pure designated entry called as a callee.)** Every emitted function interface starts
    with an IO pair slot `ivm:x(io_in io_out)`; `io_start`'s output wire is
    the io_in portal, `io_finish`'s input wire is the io_out portal. Calls to
    (transitively) IO-containing callees thread the context implicitly (the

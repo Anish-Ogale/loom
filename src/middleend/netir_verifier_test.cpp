@@ -7,6 +7,11 @@
 // from LinearizeSSA — these fixtures are hand-written net IR text, not
 // output of the producing pass.
 //
+// Stage B CORE-1: every function header carries the mandatory
+// `hasio true|false` IO-effect marking; fixtures set it consistently with
+// their body unless the fixture specifically targets a marking rule
+// (LOOM-VER-121/122/123, tests 18-20).
+//
 // Exit 0 = all checks pass. Exit 1 = failure.
 //
 //===----------------------------------------------------------------------===//
@@ -29,7 +34,7 @@ using namespace loom::middleend;
 /// Builds a minimal valid net IR text for testing.
 std::string validModule() {
   return R"(loom-net-ir v1
-function "main" "test.cpp:1:1" effect "pure"
+function "main" "test.cpp:1:1" effect "pure" hasio false
   params i32
   returns i32
   node 0 @inet.arg : i32 in [] out [0] loc "test.cpp:1:1"
@@ -65,7 +70,7 @@ int main() {
   // --- Test 3: δ on linear-only type (IoToken) ---
   {
     std::string Text = R"(loom-net-ir v1
-function "f" "t.cpp:1:1" effect "effectful"
+function "f" "t.cpp:1:1" effect "effectful" hasio true
   params IoToken
   returns IoToken
   node 0 @inet.arg : IoToken in [] out [0] loc "t.cpp:1:1"
@@ -89,7 +94,7 @@ end
   // --- Test 4: ε on non-erasable type (IoToken) ---
   {
     std::string Text = R"(loom-net-ir v1
-function "f" "t.cpp:1:1" effect "effectful"
+function "f" "t.cpp:1:1" effect "effectful" hasio false
   params IoToken
   returns
   node 0 @inet.arg : IoToken in [] out [0] loc "t.cpp:1:1"
@@ -109,7 +114,7 @@ end
   // --- Test 5: zero-use non-erasable value ---
   {
     std::string Text = R"(loom-net-ir v1
-function "f" "t.cpp:1:1" effect "effectful"
+function "f" "t.cpp:1:1" effect "effectful" hasio true
   params IoToken
   returns
   node 0 @inet.arg : IoToken in [] out [0] loc "t.cpp:1:1"
@@ -126,7 +131,7 @@ end
   // --- Test 6: unapproved integer width ---
   {
     std::string Text = R"(loom-net-ir v1
-function "f" "t.cpp:1:1" effect "pure"
+function "f" "t.cpp:1:1" effect "pure" hasio false
   params i64
   returns i64
   node 0 @inet.arg : i64 in [] out [0] loc "t.cpp:1:1"
@@ -143,7 +148,7 @@ end
   // --- Test 7: multiple io_start in one function ---
   {
     std::string Text = R"(loom-net-ir v1
-function "f" "t.cpp:1:1" effect "effectful"
+function "f" "t.cpp:1:1" effect "effectful" hasio true
   params
   returns
   node 0 @inet.io_start : IoToken in [] out [0] loc "t.cpp:2:3"
@@ -166,7 +171,7 @@ end
   // --- Test 8: consumer port with multiple wires (linearity violation) ---
   {
     std::string Text = R"(loom-net-ir v1
-function "f" "t.cpp:1:1" effect "pure"
+function "f" "t.cpp:1:1" effect "pure" hasio false
   params i32 i32
   returns i32
   node 0 @inet.arg : i32 in [] out [0] loc "t.cpp:1:1"
@@ -191,7 +196,7 @@ end
   // --- Test 9: δ with wrong arity (1 output instead of >=2) ---
   {
     std::string Text = R"(loom-net-ir v1
-function "f" "t.cpp:1:1" effect "pure"
+function "f" "t.cpp:1:1" effect "pure" hasio false
   params i32
   returns i32
   node 0 @inet.arg : i32 in [] out [0] loc "t.cpp:1:1"
@@ -213,7 +218,7 @@ end
   // --- Test 10: return count mismatch ---
   {
     std::string Text = R"(loom-net-ir v1
-function "f" "t.cpp:1:1" effect "pure"
+function "f" "t.cpp:1:1" effect "pure" hasio false
   params i32
   returns i32 i32
   node 0 @inet.arg : i32 in [] out [0] loc "t.cpp:1:1"
@@ -233,7 +238,7 @@ end
   // --- Test 11: duplicate node id ---
   {
     std::string Text = R"(loom-net-ir v1
-function "f" "t.cpp:1:1" effect "pure"
+function "f" "t.cpp:1:1" effect "pure" hasio false
   params i32
   returns i32
   node 0 @inet.arg : i32 in [] out [0] loc "t.cpp:1:1"
@@ -278,7 +283,7 @@ end
   // --- Test 14 (N6): empty function rejected (LOOM-VER-101) ---
   {
     std::string Text = R"(loom-net-ir v1
-function "f" "t.cpp:1:1" effect "pure"
+function "f" "t.cpp:1:1" effect "pure" hasio false
   params
   returns
 end
@@ -295,7 +300,7 @@ end
   // --- Test 15 (N1): constant values preserved in round-trip ---
   {
     std::string Text = R"(loom-net-ir v1
-function "f" "t.cpp:1:1" effect "pure"
+function "f" "t.cpp:1:1" effect "pure" hasio false
   params
   returns u32
   node 0 @inet.const : u32 value 42 in [] out [0] loc "t.cpp:2:3"
@@ -329,7 +334,7 @@ end
   // (Branch here) are rejected with LOOM-VER-120 ---
   {
     std::string Text = R"(loom-net-ir v1
-function "_Z4demov" "repro.cpp:1:1" effect "effectful"
+function "_Z4demov" "repro.cpp:1:1" effect "effectful" hasio true
   params 
   returns 
   node 0 @inet.io_start : IoToken in [] out [0] loc "repro.cpp:2:1"
@@ -359,7 +364,7 @@ end
     // (a) node 3 lists wire 0 as an extra input; wire 0's annotation still
     // says consumer node 2 -> LOOM-VER-071.
     std::string Text = R"(loom-net-ir v1
-function "main" "test.cpp:1:1" effect "pure"
+function "main" "test.cpp:1:1" effect "pure" hasio false
   params i32
   returns i32
   node 0 @inet.arg : i32 in [] out [0] loc "test.cpp:1:1"
@@ -383,7 +388,7 @@ end
     // (b) wire 2's consumer annotation says node 2, but node 2 does not
     // list wire 2 as input (node 3 does) -> LOOM-VER-074 (and -071).
     std::string Text = R"(loom-net-ir v1
-function "main" "test.cpp:1:1" effect "pure"
+function "main" "test.cpp:1:1" effect "pure" hasio false
   params i32
   returns i32
   node 0 @inet.arg : i32 in [] out [0] loc "test.cpp:1:1"
@@ -402,6 +407,116 @@ end
       if (D.Code == "LOOM-VER-074")
         Found074 = true;
     CHECK(Found074);
+  }
+
+  // --- Test 18 (CORE-1, rule a): IO primitive inside a pure function ---
+  // Function marked hasio false but contains an io_start node kind ->
+  // LOOM-VER-121 (the marking mismatch also trips LOOM-VER-122; this
+  // fixture targets the specific rule-(a) diagnostic).
+  {
+    std::string Text = R"(loom-net-ir v1
+function "f" "t.cpp:1:1" effect "effectful" hasio false
+  params
+  returns
+  node 0 @inet.io_start : IoToken in [] out [0] loc "t.cpp:2:3"
+  node 1 @inet.io_finish : IoToken in [0] out [] loc "t.cpp:3:3"
+  wire 0 : IoToken from 0:0 to 1:0
+end
+)";
+    VerifierResult R = verifyNetIRText(Text);
+    CHECK(!R.Valid);
+    bool Found121 = false;
+    for (const auto &D : R.Diags)
+      if (D.Code == "LOOM-VER-121")
+        Found121 = true;
+    CHECK(Found121);
+  }
+
+  // --- Test 19 (CORE-1, rule b): stray/missing IO interface marking ---
+  // Both mismatch directions are fixtures.
+  {
+    // (a) stray marking: hasio true but the body is pure (no IO node
+    // kinds, no IO-reachable callees) -> recomputed false -> LOOM-VER-122.
+    std::string Text = R"(loom-net-ir v1
+function "f" "t.cpp:1:1" effect "pure" hasio true
+  params
+  returns u32
+  node 0 @inet.const : u32 value 42 in [] out [0] loc "t.cpp:2:3"
+  node 1 @inet.ret : bool in [0] out [] loc "t.cpp:3:3"
+  wire 0 : u32 from 0:0 to 1:0
+end
+)";
+    VerifierResult R = verifyNetIRText(Text);
+    CHECK(!R.Valid);
+    bool Found122 = false;
+    for (const auto &D : R.Diags)
+      if (D.Code == "LOOM-VER-122")
+        Found122 = true;
+    CHECK(Found122);
+  }
+  {
+    // (b) missing marking: caller marked hasio false but calls an
+    // IO-bearing callee (correctly marked true) — backward propagation
+    // recomputes the caller as true -> LOOM-VER-122 on the caller only.
+    std::string Text = R"(loom-net-ir v1
+function "callee" "t.cpp:1:1" effect "effectful" hasio true
+  params
+  returns
+  node 0 @inet.io_start : IoToken in [] out [0] loc "t.cpp:2:3"
+  node 1 @inet.io_finish : IoToken in [0] out [] loc "t.cpp:3:3"
+  wire 0 : IoToken from 0:0 to 1:0
+end
+function "caller" "t.cpp:10:1" effect "pure" hasio false
+  params
+  returns
+  node 0 @inet.call : bool callee "callee" in [] out [] loc "t.cpp:11:3"
+  node 1 @inet.ret : bool in [] out [] loc "t.cpp:12:3"
+end
+)";
+    VerifierResult R = verifyNetIRText(Text);
+    CHECK(!R.Valid);
+    bool Found122 = false;
+    bool CalleeClean = true;
+    for (const auto &D : R.Diags) {
+      if (D.Code == "LOOM-VER-122") {
+        Found122 = true;
+        if (D.Context.find("caller") == std::string::npos)
+          CalleeClean = false;
+      }
+    }
+    CHECK(Found122);
+    CHECK(CalleeClean); // the correctly-marked callee must not be flagged
+  }
+
+  // --- Test 20 (CORE-1, rule c): EffectToken-typed wire on a Call node ---
+  // Token threading is an emitter convention, never a NetIR Call operand:
+  // a call node carrying an IoToken input/output wire -> LOOM-VER-123.
+  {
+    std::string Text = R"(loom-net-ir v1
+function "f" "t.cpp:1:1" effect "effectful" hasio true
+  params
+  returns
+  node 0 @inet.io_start : IoToken in [] out [0] loc "t.cpp:2:3"
+  node 1 @inet.call : IoToken callee "g" in [0] out [1] loc "t.cpp:3:3"
+  node 2 @inet.io_finish : IoToken in [1] out [] loc "t.cpp:4:3"
+  wire 0 : IoToken from 0:0 to 1:0
+  wire 1 : IoToken from 1:0 to 2:0
+end
+function "g" "t.cpp:10:1" effect "effectful" hasio true
+  params
+  returns
+  node 0 @inet.io_start : IoToken in [] out [0] loc "t.cpp:11:3"
+  node 1 @inet.io_finish : IoToken in [0] out [] loc "t.cpp:12:3"
+  wire 0 : IoToken from 0:0 to 1:0
+end
+)";
+    VerifierResult R = verifyNetIRText(Text);
+    CHECK(!R.Valid);
+    bool Found123 = false;
+    for (const auto &D : R.Diags)
+      if (D.Code == "LOOM-VER-123")
+        Found123 = true;
+    CHECK(Found123);
   }
 
   std::cout << "netir_verifier_test: ALL PASS\n";

@@ -3,7 +3,7 @@
 // Loom Phase 2, tickets T-402/T-403/T-406 (2026-12-25).
 // Implements the mandatory pass order (architecture §2):
 //   curated -O3 cleanup → allowed-IR check → single-IO-root check →
-//   RefToWirePair → LinearizeSSA → Net IR construction.
+//   IO-effect analysis → RefToWirePair → LinearizeSSA → Net IR construction.
 //
 // PD-1: pure interaction nets only.
 //
@@ -929,6 +929,92 @@ void runSingleIORootCheck(Module &M, MiddleEndResult &Result) {
 } // namespace
 
 //===----------------------------------------------------------------------===//
+// Step 3b: IOEffectAnalysis — transitive IO-effect marking (Stage B CORE-1)
+//===----------------------------------------------------------------------===//
+
+namespace {
+
+/// Computes the transitive "performs IO" marking for every function that
+/// LinearizeSSA will lower to a NetFunction. The marking is threaded into
+/// lowerFunctionToNet so each NetFunction carries HasIO — the single
+/// normative source for the emitter's implicit IO-pair threading (the
+/// emitter's local fixpoint is deleted; Stage B CORE-1).
+///
+/// The computation deliberately mirrors what the independent verifier
+/// recomputes from the serialized NetIR alone (LOOM-VER-122): same function
+/// set (the runLinearizeSSA skip set), same direct-IO definition (a call to
+/// any inet::io_* intrinsic in the body — these lower 1:1 to IO node kinds),
+/// same call-graph edges (direct calls to functions in the same lowerable
+/// set — these lower 1:1 to NetIR Call nodes resolvable in the module).
+/// Any divergence between the two computations is a verifier rejection,
+/// never a silent mis-emission.
+///
+/// Pure analysis: emits no diagnostics, never rejects.
+void runIOEffectAnalysis(Module &M, std::map<std::string, bool> &Marking) {
+  std::map<std::string, std::set<std::string>> CallGraph; // caller -> callees
+  for (Function &F : M) {
+    // Same skip set as runLinearizeSSA: only functions that become
+    // NetFunctions participate in the marking.
+    if (F.isDeclaration() || F.getName().starts_with("llvm.") ||
+        isIOIntrinsicName(F.getName()) || isInLoomPublicHeader(F))
+      continue;
+    const std::string Name = F.getName().str();
+    Marking[Name] = false;
+    for (BasicBlock &BB : F) {
+      for (Instruction &I : BB) {
+        CallInst *CI = dyn_cast<CallInst>(&I);
+        if (!CI)
+          continue;
+        Function *Callee = CI->getCalledFunction();
+        if (!Callee)
+          continue; // indirect calls are clean-rejected at lowering
+        if (isIOIntrinsicName(Callee->getName())) {
+          // Direct IO-bearing: the call lowers to an IO node kind.
+          Marking[Name] = true;
+          continue;
+        }
+        // Conservative: only direct calls to functions defined in the
+        // module (same lowerable set) propagate the effect; calls to
+        // declarations / opaque boundaries cannot be resolved and are
+        // ignored here exactly as the verifier ignores Call nodes whose
+        // callee is absent from the NetModule.
+        if (Callee->isDeclaration() ||
+            Callee->getName().starts_with("llvm.") ||
+            isIOIntrinsicName(Callee->getName()) ||
+            isInLoomPublicHeader(*Callee))
+          continue;
+        CallGraph[Name].insert(Callee->getName().str());
+      }
+    }
+  }
+
+  // Backward fixed-point propagation over the call graph (worklist;
+  // mutual recursion / SCCs converge naturally). Deterministic: std::map
+  // iterates in sorted name order and the fixpoint is order-independent.
+  bool Changed = true;
+  while (Changed) {
+    Changed = false;
+    for (auto &[Name, HasIO] : Marking) {
+      if (HasIO)
+        continue;
+      auto It = CallGraph.find(Name);
+      if (It == CallGraph.end())
+        continue;
+      for (const std::string &Callee : It->second) {
+        auto MarkIt = Marking.find(Callee);
+        if (MarkIt != Marking.end() && MarkIt->second) {
+          HasIO = true;
+          Changed = true;
+          break;
+        }
+      }
+    }
+  }
+}
+
+} // namespace
+
+//===----------------------------------------------------------------------===//
 // Step 4: RefToWirePair — T& -> (in, out) wire pairs
 //===----------------------------------------------------------------------===//
 
@@ -1177,8 +1263,16 @@ bool mapCmpOp(CmpInst::Predicate Pred, bool IsSigned, NetTypeKind TypeKind,
 ///            values; reject zero-use non-erasable and multi-use
 ///            linear-only values (architecture §5.5, spec §4.2).
 bool lowerFunctionToNet(Function &F, const loom::metadata::SideTable &ST,
+                        const std::map<std::string, bool> &IOMarking,
                         NetFunction &Out, MiddleEndResult &Result) {
   Out.QualifiedName = F.getName().str();
+  // Transitive IO-effect marking from IOEffectAnalysis (Stage B CORE-1).
+  // Conservative default true when the name is absent (cannot happen: the
+  // analysis and this lowering share the same skip set) — true keeps the
+  // emitter's IO-pair interface, and the verifier's independent
+  // recomputation (LOOM-VER-122) rejects any residual mismatch.
+  auto MarkIt = IOMarking.find(Out.QualifiedName);
+  Out.HasIO = (MarkIt != IOMarking.end()) ? MarkIt->second : true;
   if (const DISubprogram *SP = F.getSubprogram()) {
     Out.Loc.File = SP->getFilename().str();
     Out.Loc.Line = SP->getLine();
@@ -2326,6 +2420,7 @@ bool lowerFunctionToNet(Function &F, const loom::metadata::SideTable &ST,
 }
 
 void runLinearizeSSA(Module &M, const loom::metadata::SideTable &ST,
+                     const std::map<std::string, bool> &IOMarking,
                      MiddleEndResult &Result) {
   for (Function &F : M) {
     if (F.isDeclaration() || F.getName().starts_with("llvm."))
@@ -2336,7 +2431,7 @@ void runLinearizeSSA(Module &M, const loom::metadata::SideTable &ST,
     if (isIOIntrinsicName(F.getName()) || isInLoomPublicHeader(F))
       continue;
     NetFunction NF;
-    if (!lowerFunctionToNet(F, ST, NF, Result))
+    if (!lowerFunctionToNet(F, ST, IOMarking, NF, Result))
       continue;
     Result.Module.Functions.push_back(std::move(NF));
   }
@@ -2390,6 +2485,14 @@ MiddleEndResult runMiddleEndPipeline(llvm::Module &M,
     return Result;
   }
 
+  // Step 3b: IO-effect analysis (Stage B CORE-1) — transitive IO marking
+  // threaded into NetIR construction (NetFunction::HasIO). Must run after
+  // curated cleanup (Step 1) so it sees the same IR the lowering sees, and
+  // before LinearizeSSA so the marking reaches NetIR. Pure analysis; emits
+  // no diagnostics.
+  std::map<std::string, bool> IOMarking;
+  runIOEffectAnalysis(M, IOMarking);
+
   // Step 4: RefToWirePair (metadata validation + wire-pair plan).
   runRefToWirePair(M, ST, Result);
   if (Result.hasErrors()) {
@@ -2398,7 +2501,7 @@ MiddleEndResult runMiddleEndPipeline(llvm::Module &M,
   }
 
   // Step 5: LinearizeSSA + Net IR construction.
-  runLinearizeSSA(M, ST, Result);
+  runLinearizeSSA(M, ST, IOMarking, Result);
   if (Result.hasErrors()) {
     Result.Success = false;
     return Result;

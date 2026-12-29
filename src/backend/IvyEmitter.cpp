@@ -8,7 +8,6 @@
 #include "IvyEmitter.h"
 
 #include <algorithm>
-#include <map>
 #include <set>
 #include <sstream>
 
@@ -28,28 +27,36 @@ namespace {
 struct NetEmitter {
   const NetFunction &F;
   const NetModule &M;
-  /// Transitive "contains IO operations" map (qualified name -> bool),
-  /// computed by emitIvyModule. Calls to IO-containing callees thread the
-  /// implicit IO context; calls to pure callees get an isolated pass-through
-  /// IO pair so the explicit token chain is undisturbed.
-  const std::map<std::string, bool> *ContainsIO = nullptr;
+  /// Qualified name of the designated entry function (empty when no
+  /// iv:main wrapper is emitted). Selected exactly as emitMainWrapper
+  /// selects the grafted entry net: qualified-name match against
+  /// IvyEmitterOptions::EntryFunction.
+  std::string EntryName;
+  /// True when this net keeps the implicit (io_in, io_out) interface pair:
+  /// IO-bearing functions (HasIO) and the entry function (which always
+  /// keeps the IO-root pair regardless of HasIO, per the pinned-runner
+  /// contract in IvyEmitter.h). Pure non-entry functions emit no IO pair
+  /// slot, no IO portal wires, and no pass-through rewrite (Stage B
+  /// CORE-1).
+  bool KeepIO = false;
   std::ostringstream Out;
   std::string Err;
   std::uint32_t FreshCounter = 0;
 
   /// Current implicit IO-context wire name (see IvyEmitter.h contract).
+  /// Only meaningful when KeepIO is true.
   std::string CurIO;
-  /// io_in / io_out portal wire names.
+  /// io_in / io_out portal wire names (only when KeepIO).
   std::string IOIn, IOOut;
   /// Collected portal wires.
   std::vector<std::string> ParamWires;
   std::vector<std::string> ReturnWires;
 
   explicit NetEmitter(const NetFunction &Fn, const NetModule &Mod,
-                     const std::map<std::string, bool> &CIO)
-      : F(Fn), M(Mod) {
-    ContainsIO = &CIO;
-  }
+                      std::string Entry)
+      : F(Fn), M(Mod), EntryName(std::move(Entry)),
+        KeepIO(Fn.HasIO ||
+               (!EntryName.empty() && Fn.QualifiedName == EntryName)) {}
 
   bool fail(const std::string &Code, const std::string &Msg) {
     if (Err.empty())
@@ -347,25 +354,52 @@ struct NetEmitter {
         if (T.kind() == NetTypeKind::EffectToken)
           return fail("LOOM-BE-033", "IoToken-typed call results are not yet "
                                          "supported");
-      // Mirror tree: callee interface shape with caller wires. IO-context
-      // threading depends on whether the callee (transitively) performs IO:
-      // IO-containing callees consume/produce the context (the NetIR cannot
-      // represent token wires on calls, so this is implicit); pure callees
-      // get an isolated pass-through pair so the caller's explicit token
-      // chain is undisturbed.
-      bool CalleeIO = ContainsIO && ContainsIO->count(N.CalleeName) &&
-                      ContainsIO->at(N.CalleeName);
+      // Mirror tree: callee interface shape with caller wires. INVARIANT
+      // (Watchdog round 1, finding 1): every graft's mirror tree shape must
+      // EXACTLY equal the callee's EMITTED interface shape. The interface
+      // keeps the IO pair slot when CalleeKeepIO = HasIO || (callee is the
+      // designated entry) — the same KeepIO condition the callee's own
+      // emission used — so the graft decision keys on CalleeKeepIO, not on
+      // HasIO alone (keying on HasIO alone mis-shaped grafts to a pure
+      // designated entry: value slots against a pair-carrying interface).
+      const bool CalleeKeepIO =
+          Callee->HasIO ||
+          (!EntryName.empty() && N.CalleeName == EntryName);
+      if (Callee->HasIO && !KeepIO)
+        return fail("LOOM-BE-081",
+                    "pure function (hasio false, non-entry) calls a callee "
+                    "whose emitted interface keeps the IO pair ('" +
+                        N.CalleeName +
+                        "', hasio true); IO-effect marking inconsistency — "
+                        "the verifier's LOOM-VER-122 must reject this module");
       std::vector<std::string> Slots;
       std::string NextIO;
-      if (CalleeIO) {
+      if (Callee->HasIO) {
+        // IO-bearing callee (caller KeepIO guaranteed by LOOM-BE-081
+        // above): thread the implicit IO context through the leading pair
+        // slot — the established IO-callee path. (Callers whose own
+        // explicit token chain continues past the call clean-reject with
+        // LOOM-BE-021: NetIR cannot route token wires through calls —
+        // pre-existing limitation, unchanged from baseline.)
         NextIO = fresh();
         Slots.push_back("ivm:x(" + CurIO + " " + NextIO + ")");
-      } else {
+      } else if (CalleeKeepIO) {
+        // Pure designated entry as callee: its emitted interface keeps the
+        // IO pair slot (entry default) but the callee performs no IO, so
+        // the slot is INERT — mirror it with an isolated pass-through pair
+        // (fresh wires + link) and do NOT advance the caller's context.
+        // Advancing CurIO here would break LOOM-BE-021 chain continuity
+        // for any caller whose own explicit token chain continues past the
+        // call (NetIR cannot route token wires through calls — VER-123);
+        // the isolated pair matches the interface shape while leaving the
+        // caller's chain undisturbed (this is the pre-CORE-1 baseline
+        // shape for pure callees, restored for exactly this case).
         const std::string FA = fresh();
         const std::string FB = fresh();
         Slots.push_back("ivm:x(" + FA + " " + FB + ")");
-        Out << FA << " = " << FB << "\n"; // isolated pass-through pair
+        Out << FA << " = " << FB << "\n";
       }
+      // else (!CalleeKeepIO): pure non-entry callee — value slots only.
       for (std::uint32_t ArgW : N.InputWires)
         Slots.push_back(W(ArgW));
       std::vector<std::string> ResultWires;
@@ -374,7 +408,7 @@ struct NetEmitter {
       Slots.push_back(buildTree(ResultWires));
       Out << "ivm:graft[:loom:" << ivySafeName(N.CalleeName) << "] = "
           << chainSlots(Slots) << "\n";
-      if (CalleeIO)
+      if (Callee->HasIO)
         CurIO = NextIO;
       return true;
     }
@@ -452,6 +486,32 @@ struct NetEmitter {
   bool emit() {
     if (F.QualifiedName.empty())
       return fail("LOOM-BE-031", "function name is empty");
+    // Fail-closed (Stage B CORE-1): a function marked hasio false must not
+    // contain IO node kinds (entry or not — Watchdog round 2 hardening: key
+    // on HasIO, not KeepIO, so a mis-marked entry is also rejected here).
+    // The middle-end marking plus verifier rules LOOM-VER-121/122 guarantee
+    // this on verified input; reaching an IO node here means corrupted
+    // input, so reject rather than mis-emit.
+    if (!F.HasIO) {
+      for (const NetNode &N : F.Nodes) {
+        switch (N.Kind) {
+        case NetNodeKind::IOStart:
+        case NetNodeKind::IOPrintChar:
+        case NetNodeKind::IOPrintByte:
+        case NetNodeKind::IOFlush:
+        case NetNodeKind::IOReadByte:
+        case NetNodeKind::IOReadChar:
+        case NetNodeKind::IOFinish:
+          return fail("LOOM-BE-080",
+                      "IO node kind " +
+                          std::string(loom::middleend::toString(N.Kind)) +
+                          " in a function marked hasio false; "
+                          "IO-effect marking invariant violated");
+        default:
+          break;
+        }
+      }
+    }
     // --- Pre-scan: portals and IO boundary nodes (no fresh allocs) ---
     const NetNode *IOStart = nullptr;
     const NetNode *IOFinish = nullptr;
@@ -501,24 +561,26 @@ struct NetEmitter {
     }
 
     // --- Single-pass body emission with IO-chain tracking ---
-    if (IOStart) {
-      if (IOStart->OutputWires.size() != 1)
-        return fail("LOOM-BE-051", "io_start must have exactly 1 output");
-      IOIn = wireName(IOStart->OutputWires[0]);
-    } else {
-      IOIn = fresh();
-    }
-    CurIO = IOIn;
     bool SawFinish = false;
+    if (KeepIO) {
+      if (IOStart) {
+        if (IOStart->OutputWires.size() != 1)
+          return fail("LOOM-BE-051", "io_start must have exactly 1 output");
+        IOIn = wireName(IOStart->OutputWires[0]);
+      } else {
+        IOIn = fresh();
+      }
+      CurIO = IOIn;
+    }
     // Member Out accumulates BODY text during the node loop; the interface
     // statement is prepended afterwards.
     for (const NetNode &N : F.Nodes) {
-      if (N.Kind == NetNodeKind::IOStart) {
+      if (KeepIO && N.Kind == NetNodeKind::IOStart) {
         if (wireName(N.OutputWires[0]) != CurIO)
           return fail("LOOM-BE-021", "io_start output is not the IO entry wire");
         continue; // interface boundary; no statement
       }
-      if (N.Kind == NetNodeKind::IOFinish) {
+      if (KeepIO && N.Kind == NetNodeKind::IOFinish) {
         if (N.InputWires.size() != 1 || wireName(N.InputWires[0]) != CurIO)
           return fail("LOOM-BE-021", "IoToken chain discontinuity at io_finish");
         IOOut = wireName(N.InputWires[0]);
@@ -530,27 +592,32 @@ struct NetEmitter {
     }
     const std::string BodyText = Out.str();
     Out.str("");
-    if (!SawFinish)
-      IOOut = CurIO;
-    // Validate the io_finish chain BEFORE any pass-through rewrite of IOOut
-    // (the rewrite below changes IOOut, so this check must see the original).
-    if (SawFinish && CurIO != IOOut)
-      return fail("LOOM-BE-021", "IO context advanced past io_finish");
     std::string PassThrough;
-    if (IOOut == IOIn) {
-      // Untouched IO context (no IO ops, no calls), or io_start flowing
-      // directly to io_finish with no intervening IO ops: emit two distinct
-      // portals with an explicit pass-through link instead of the degenerate
-      // ivm:x(W W) interface shape (Watchdog F-7 — empirically benign at the
-      // pin but an undocumented shape relying on parser leniency).
-      const std::string NewOut = fresh();
-      PassThrough = IOIn + " = " + NewOut + "\n";
-      IOOut = NewOut;
+    if (KeepIO) {
+      if (!SawFinish)
+        IOOut = CurIO;
+      // Validate the io_finish chain BEFORE any pass-through rewrite of IOOut
+      // (the rewrite below changes IOOut, so this check must see the original).
+      if (SawFinish && CurIO != IOOut)
+        return fail("LOOM-BE-021", "IO context advanced past io_finish");
+      if (IOOut == IOIn) {
+        // Untouched IO context (no IO ops, no calls), or io_start flowing
+        // directly to io_finish with no intervening IO ops: emit two distinct
+        // portals with an explicit pass-through link instead of the degenerate
+        // ivm:x(W W) interface shape (Watchdog F-7 — empirically benign at the
+        // pin but an undocumented shape relying on parser leniency).
+        const std::string NewOut = fresh();
+        PassThrough = IOIn + " = " + NewOut + "\n";
+        IOOut = NewOut;
+      }
     }
 
     // --- Interface statement, then pass-through, then body ---
+    // Pure non-entry functions (Stage B CORE-1) emit no IO pair slot: the
+    // interface chain is the param portals plus the returns tree only.
     std::vector<std::string> Slots;
-    Slots.push_back("ivm:x(" + IOIn + " " + IOOut + ")");
+    if (KeepIO)
+      Slots.push_back("ivm:x(" + IOIn + " " + IOOut + ")");
     for (const std::string &P : ParamWires)
       Slots.push_back(P);
     Slots.push_back(buildTree(ReturnWires));
@@ -733,47 +800,12 @@ IvyEmitterResult emitIvyModule(const NetModule &M,
               return A->QualifiedName < B->QualifiedName;
             });
 
-  // Transitive "contains IO" fixpoint: a function contains IO if it has an
-  // IO node or calls a function that contains IO. Drives the implicit
-  // IO-context threading at call sites (see NetEmitter::emitNode).
-  std::map<std::string, bool> ContainsIO;
-  for (const NetFunction *F : Funcs) {
-    bool Direct = false;
-    for (const NetNode &N : F->Nodes) {
-      switch (N.Kind) {
-      case NetNodeKind::IOStart:
-      case NetNodeKind::IOPrintChar:
-      case NetNodeKind::IOPrintByte:
-      case NetNodeKind::IOFlush:
-      case NetNodeKind::IOReadByte:
-      case NetNodeKind::IOReadChar:
-      case NetNodeKind::IOFinish:
-        Direct = true;
-        break;
-      default:
-        break;
-      }
-      if (Direct)
-        break;
-    }
-    ContainsIO[F->QualifiedName] = Direct;
-  }
-  bool Changed = true;
-  while (Changed) {
-    Changed = false;
-    for (const NetFunction *F : Funcs) {
-      if (ContainsIO[F->QualifiedName])
-        continue;
-      for (const NetNode &N : F->Nodes) {
-        if (N.Kind == NetNodeKind::Call && ContainsIO.count(N.CalleeName) &&
-            ContainsIO[N.CalleeName]) {
-          ContainsIO[F->QualifiedName] = true;
-          Changed = true;
-          break;
-        }
-      }
-    }
-  }
+  // The transitive IO-effect marking is NOT recomputed here (Stage B
+  // CORE-1): NetFunction::HasIO — produced by the middle-end
+  // IOEffectAnalysis pass and independently verified (LOOM-VER-121/122) —
+  // is the single normative source. It drives both the interface shape
+  // (pure non-entry functions emit no IO pair slot) and the call-site
+  // threading (NetEmitter::emitNode).
 
   std::ostringstream Out;
   if (!Opts.EntryFunction.empty()) {
@@ -786,7 +818,10 @@ IvyEmitterResult emitIvyModule(const NetModule &M,
   }
 
   for (const NetFunction *F : Funcs) {
-    NetEmitter E(*F, M, ContainsIO);
+    // The entry name is passed through so both this net's interface shape
+    // (KeepIO) and every graft mirroring it (CalleeKeepIO in emitNode) key
+    // on the same entry selection emitMainWrapper uses.
+    NetEmitter E(*F, M, Opts.EntryFunction);
     std::ostringstream Body;
     // NetEmitter writes into its own stream; swap to indent-free text.
     if (!E.emit()) {

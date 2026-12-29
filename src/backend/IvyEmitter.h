@@ -14,10 +14,18 @@
 //   - Each Loom function becomes a global net `:loom:<mangled-name>` whose
 //     free-port interface tree is a right-nested chain of `ivm:x`
 //     combinators over the slots
-//       [IO pair, param portals..., returns tree]
+//       [IO pair?, param portals..., returns tree]
 //     where the IO pair is `ivm:x(io_in io_out)`, param portals are the
 //     Argument node output wires, and the returns tree is `ivm:eraser`
 //     (0 returns), a bare wire (1), or a nested x-chain (>=2).
+//     Stage B CORE-1: the IO pair slot is present ONLY for IO-bearing
+//     functions (NetFunction::HasIO — the middle-end IOEffectAnalysis
+//     marking, independently verified as LOOM-VER-121/122, is the single
+//     normative source) and for the entry function (which always keeps the
+//     IO-root pair per the runner contract below). Pure non-entry
+//     functions emit no IO pair slot, no io_in/io_out portal wires, and no
+//     pass-through rewrite: their interface chain is the param portals
+//     plus the returns tree only.
 //   - `ivm:x`/`ivm:y` are the two symmetric interaction combinators
 //     (labels 0/1). Same-label principal ports annihilate and route aux
 //     wires pairwise; this is the call/interface mechanism (mirrors
@@ -42,7 +50,26 @@
 //     the token wire chain.
 //   - Calls emit as `ivm:graft[:loom:<callee>] = <mirror tree>` where the
 //     mirror tree reproduces the callee interface shape with the caller's
-//     wires; same-label annihilation routes args/results/IO.
+//     wires; same-label annihilation routes args/results/IO. INVARIANT
+//     (Watchdog round 1): the mirror tree shape must EXACTLY equal the
+//     callee's EMITTED interface shape, so the graft decision keys on
+//     CalleeKeepIO = callee.HasIO || (callee is the designated entry) —
+//     the same condition that shaped the callee's interface:
+//       - callee.HasIO (caller keeps IO): thread the implicit IO context
+//         through a leading `ivm:x(cur_io next_io)` slot (established
+//         IO-callee path; callers whose own token chain continues past the
+//         call clean-reject LOOM-BE-021 — NetIR cannot route token wires
+//         through calls);
+//       - callee.HasIO && pure non-entry caller: clean-reject LOOM-BE-081
+//         (marking inconsistency; LOOM-VER-122 rejects upstream);
+//       - !callee.HasIO && CalleeKeepIO (pure designated entry as callee):
+//         mirror the pair slot with an ISOLATED INERT pass-through pair
+//         (fresh wires + link) and do NOT advance the caller's context —
+//         the slot is inert (the entry performs no IO) and advancing CurIO
+//         would break LOOM-BE-021 continuity for callers whose explicit
+//         token chain continues past the call;
+//       - !CalleeKeepIO (pure non-entry callee): VALUE SLOTS ONLY — no IO
+//         pair slot and no pass-through link.
 //   - The iv:main wrapper mirrors upstream insert_main_net
 //     (vine/src/components/emitter.rs): the runtime IO value enters at the
 //     wrapper's outer x node and the entry net's io_out wire becomes the
@@ -50,7 +77,9 @@
 //
 // Clean-reject (never mis-emit): multi-result calls, IoToken-typed
 // params/returns/call args, io_read_* nodes, Branch/Loop/aggregate node
-// kinds, and names outside the Ivy lexer's path alphabet.
+// kinds, IO node kinds inside pure (hasio-false, non-entry) functions
+// (LOOM-BE-080), pure-function calls to IO-bearing callees (LOOM-BE-081),
+// and names outside the Ivy lexer's path alphabet.
 // Each rejection carries a LOOM-BE-NNN diagnostic; see
 // docs/evidence/phase-3/phase-3-summary.md for the blocked-scope record.
 //

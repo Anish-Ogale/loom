@@ -585,6 +585,121 @@ struct Verifier {
       }
     }
   }
+
+  // --- Module-level rules: IO-effect marking consistency (Stage B CORE-1)
+  // ---
+  // The serialized NetFunction::HasIO marking is the single normative
+  // source for the emitter's implicit IO-pair threading, so it is verified
+  // here independently of the producing pass, recomputed from NetIR alone:
+  //   (a) LOOM-VER-121: HasIO == false but the function contains an IO node
+  //       kind — an IO primitive inside a pure function.
+  //   (b) LOOM-VER-122: the serialized marking must equal the marking
+  //       recomputed from the module call graph over NetIR Call nodes plus
+  //       direct IO node kinds (backward fixed-point propagation). Any
+  //       mismatch, in either direction, is a stray/missing IO interface
+  //       marking.
+  //   (c) LOOM-VER-123: a Call node must never carry an EffectToken-typed
+  //       input or output wire — token threading is an emitter convention,
+  //       never a NetIR Call operand (IoToken drop/duplicate around calls).
+  void checkIOEffectMarking(const NetModule &M) {
+    auto IsIOKind = [](NetNodeKind K) {
+      switch (K) {
+      case NetNodeKind::IOStart:
+      case NetNodeKind::IOPrintChar:
+      case NetNodeKind::IOPrintByte:
+      case NetNodeKind::IOFlush:
+      case NetNodeKind::IOReadByte:
+      case NetNodeKind::IOReadChar:
+      case NetNodeKind::IOFinish:
+        return true;
+      default:
+        return false;
+      }
+    };
+
+    std::map<std::string, bool> Expected; // name -> recomputed marking
+    std::map<std::string, std::set<std::string>> CallGraph; // caller->callees
+    for (const NetFunction &F : M.Functions) {
+      bool Direct = false;
+      std::map<std::uint32_t, const NetWire *> Wires;
+      for (const NetWire &W : F.Wires)
+        Wires[W.Id] = &W;
+      for (const NetNode &N : F.Nodes) {
+        if (IsIOKind(N.Kind)) {
+          Direct = true;
+          if (!F.HasIO) {
+            // (a) IO primitive inside a function marked pure.
+            error("LOOM-VER-121",
+                  "function is marked hasio false but contains IO node kind " +
+                      std::string(toString(N.Kind)) +
+                      " (IO primitive inside a pure function)",
+                  F.QualifiedName + " node " + std::to_string(N.Id));
+          }
+        }
+        if (N.Kind == NetNodeKind::Call) {
+          if (!N.CalleeName.empty())
+            CallGraph[F.QualifiedName].insert(N.CalleeName);
+          // (c) no EffectToken-typed wire may touch a Call node.
+          auto CheckTokWire = [&](std::uint32_t Wid, const char *Dir) {
+            auto It = Wires.find(Wid);
+            if (It != Wires.end() &&
+                It->second->Type.kind() == NetTypeKind::EffectToken) {
+              error("LOOM-VER-123",
+                    "call node carries an EffectToken-typed " + std::string(Dir) +
+                        " wire " + std::to_string(Wid) +
+                        " (IoToken drop/duplicate around calls: token "
+                        "threading is an emitter convention, never a NetIR "
+                        "Call operand)",
+                    F.QualifiedName + " node " + std::to_string(N.Id));
+            }
+          };
+          for (std::uint32_t Wid : N.InputWires)
+            CheckTokWire(Wid, "input");
+          for (std::uint32_t Wid : N.OutputWires)
+            CheckTokWire(Wid, "output");
+        }
+      }
+      Expected[F.QualifiedName] = Direct;
+    }
+
+    // (b) backward fixed-point propagation over the module call graph.
+    // Callees absent from the module cannot be resolved and propagate
+    // nothing (mirrors the middle-end analysis, which only adds edges to
+    // functions it lowers). Deterministic: std::map sorted-name iteration;
+    // the fixpoint itself is order-independent.
+    bool Changed = true;
+    while (Changed) {
+      Changed = false;
+      for (auto &[Name, Val] : Expected) {
+        if (Val)
+          continue;
+        auto It = CallGraph.find(Name);
+        if (It == CallGraph.end())
+          continue;
+        for (const std::string &Callee : It->second) {
+          auto ExpIt = Expected.find(Callee);
+          if (ExpIt != Expected.end() && ExpIt->second) {
+            Val = true;
+            Changed = true;
+            break;
+          }
+        }
+      }
+    }
+    for (const NetFunction &F : M.Functions) {
+      const bool Exp = Expected[F.QualifiedName];
+      if (F.HasIO != Exp) {
+        error("LOOM-VER-122",
+              "hasio marking mismatch: serialized " +
+                  std::string(F.HasIO ? "true" : "false") +
+                  " but independently recomputed " +
+                  std::string(Exp ? "true" : "false") +
+                  " from the module call graph and IO node kinds "
+                  "(stray/missing IO interface marking)",
+              F.QualifiedName);
+      }
+    }
+  }
 };
 
 } // namespace
@@ -623,6 +738,7 @@ VerifierResult verifyNetModule(const NetModule &M) {
     V.checkConstValues(F);
   }
   V.checkDeterminism(M);
+  V.checkIOEffectMarking(M);
   V.Result.Valid = V.Result.Diags.empty();
   return V.Result;
 }

@@ -411,6 +411,14 @@ struct NetFunction {
   NetSourceLoc Loc;
   /// Effect summary from the frontend side table (spec §6.2).
   std::string EffectSummary; // "pure" | "readonly" | "effectful" | "unknown"
+  /// Transitive IO-effect marking (Stage B CORE-1): true if this function
+  /// performs I/O directly (contains an IO node kind) or calls a function
+  /// that does. Computed by the middle-end IOEffectAnalysis pass over the
+  /// module call graph; the single normative source for the emitter's
+  /// implicit IO-pair threading. The independent verifier recomputes the
+  /// same fixpoint from NetIR alone and rejects any mismatch
+  /// (LOOM-VER-121/122).
+  bool HasIO = false;
 
   const NetNode *findNode(std::uint32_t Id) const;
   NetNode *findNode(std::uint32_t Id);

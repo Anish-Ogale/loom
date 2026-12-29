@@ -74,6 +74,8 @@ int main() {
   NetFunction F;
   F.QualifiedName = "main";
   F.EffectSummary = "effectful";
+  F.HasIO = true; // IO-effect marking (Stage B CORE-1): this function
+                  // contains io_start/io_print_char/io_finish nodes
   F.Loc = {"test.cpp", 1, 1};
   F.ParamTypes = {};
   F.ReturnTypes = {NetType::n32(32, false)};
@@ -164,24 +166,77 @@ int main() {
 
   M.Functions.push_back(F);
 
+  // A second, pure function exercises the HasIO == false serialization.
+  NetFunction Pure;
+  Pure.QualifiedName = "helper";
+  Pure.EffectSummary = "pure";
+  Pure.HasIO = false;
+  Pure.Loc = {"test.cpp", 10, 1};
+  Pure.ReturnTypes = {NetType::n32(32, false)};
+  NetNode PC0;
+  PC0.Id = 0;
+  PC0.Kind = NetNodeKind::Const;
+  PC0.Type = NetType::n32(32, false);
+  PC0.ConstValue = 7;
+  PC0.OutputWires = {0};
+  PC0.Loc = {"test.cpp", 11, 3};
+  Pure.Nodes.push_back(PC0);
+  NetNode PC1;
+  PC1.Id = 1;
+  PC1.Kind = NetNodeKind::Return;
+  PC1.Type = NetType::n32(32, false);
+  PC1.InputWires = {0};
+  PC1.Loc = {"test.cpp", 12, 3};
+  Pure.Nodes.push_back(PC1);
+  NetWire PW0;
+  PW0.Id = 0;
+  PW0.Type = NetType::n32(32, false);
+  PW0.Producer = {0, 0};
+  PW0.Consumer = {1, 0};
+  Pure.Wires.push_back(PW0);
+  M.Functions.push_back(Pure);
+
   // --- Round-trip ---
   std::string S1 = M.serialize();
+  // Both HasIO values appear in the function header lines.
+  CHECK(S1.find("hasio true") != std::string::npos);
+  CHECK(S1.find("hasio false") != std::string::npos);
   NetModule M2;
   std::string Err;
   CHECK(NetModule::parse(S1, M2, Err));
   std::string S2 = M2.serialize();
   CHECK(S1 == S2);
+  // The marking survives the round-trip per function.
+  bool SawTrue = false, SawFalse = false;
+  for (const NetFunction &RF : M2.Functions) {
+    if (RF.QualifiedName == "main") {
+      CHECK(RF.HasIO);
+      SawTrue = true;
+    }
+    if (RF.QualifiedName == "helper") {
+      CHECK(!RF.HasIO);
+      SawFalse = true;
+    }
+  }
+  CHECK(SawTrue && SawFalse);
 
   // --- Parser rejects malformed input cleanly ---
   NetModule M3;
   CHECK(!NetModule::parse("loom-net-ir v2\n", M3, Err));
-  CHECK(!NetModule::parse("loom-net-ir v1\nfunction \"x\" \"-\" effect \"pure\"\n",
+  CHECK(!NetModule::parse("loom-net-ir v1\nfunction \"x\" \"-\" effect \"pure\" hasio false\n",
                           M3, Err)); // missing end
   CHECK(!NetModule::parse("loom-net-ir v1\nbogus record\n", M3, Err));
-  CHECK(!NetModule::parse("loom-net-ir v1\nfunction \"x\" \"-\" effect \"pure\"\n"
+  CHECK(!NetModule::parse("loom-net-ir v1\nfunction \"x\" \"-\" effect \"pure\" hasio false\n"
                           "  node 0 @inet.bogus : i32 in [] out [] loc \"-\"\n"
                           "end\n",
                           M3, Err)); // unknown node kind
+  // Stage B CORE-1: the hasio marking is mandatory and strictly valued.
+  CHECK(!NetModule::parse("loom-net-ir v1\nfunction \"x\" \"-\" effect \"pure\"\n"
+                          "  params\n  returns\nend\n",
+                          M3, Err)); // missing hasio
+  CHECK(!NetModule::parse("loom-net-ir v1\nfunction \"x\" \"-\" effect \"pure\" hasio maybe\n"
+                          "  params\n  returns\nend\n",
+                          M3, Err)); // bad hasio value
 
   // --- Dup/Erase type rules encoded in the type system ---
   // f64 dup is allowed (copyable via vi:f64:fork); IoToken dup is not.

@@ -19,6 +19,16 @@
     "args_cpp": ["7u", "3u"],
     "args_ivy": ["7", "3"]
   },
+  "entry_as_callee.cpp": {
+    "entry_line": 22,
+    "args_cpp": ["7u"],
+    "args_ivy": ["7"]
+  },
+  "io_callee.cpp": {
+    "entry_line": 17,
+    "args_cpp": ["7u"],
+    "args_ivy": ["7"]
+  },
   "io_chain.cpp": {
     "entry_line": 9,
     "args_cpp": ["64u", "4u"],
@@ -43,6 +53,11 @@
     "entry_line": 24,
     "args_cpp": ["0.0", "2.0", "1.5", "-2.0"],
     "args_ivy": ["0x0000000000000000", "0x4000000000000000", "0x3FF8000000000000", "0xC000000000000000"]
+  },
+  "pure_entry.cpp": {
+    "entry_line": 17,
+    "args_cpp": ["7u"],
+    "args_ivy": ["7"]
   },
   "bool_ops.cpp": {
     "entry_line": 14,

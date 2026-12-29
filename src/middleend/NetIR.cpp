@@ -408,7 +408,8 @@ std::string NetModule::serialize() const {
   for (const NetFunction *F : Sorted) {
     OS << "function \"" << escape(F->QualifiedName) << "\" ";
     serializeLoc(OS, F->Loc);
-    OS << " effect \"" << escape(F->EffectSummary) << "\"\n";
+    OS << " effect \"" << escape(F->EffectSummary) << "\"";
+    OS << " hasio " << (F->HasIO ? "true" : "false") << "\n";
 
     OS << "  params ";
     for (size_t I = 0; I < F->ParamTypes.size(); ++I) {
@@ -729,6 +730,20 @@ bool NetModule::parse(std::string_view Text, NetModule &Out, std::string &Error)
       if (!parseQuoted(Rest, Eff))
         return Fail("expected quoted effect summary");
       Current.EffectSummary = Eff;
+      // hasio true|false (Stage B CORE-1: transitive IO-effect marking;
+      // mandatory — a header without it is corrupted/old-format IR).
+      if (!parseToken(Rest, Tok) || Tok != "hasio")
+        return Fail("expected 'hasio'");
+      std::string HasIOTok;
+      if (!parseToken(Rest, HasIOTok))
+        return Fail("expected 'true' or 'false' after 'hasio'");
+      if (HasIOTok == "true") {
+        Current.HasIO = true;
+      } else if (HasIOTok == "false") {
+        Current.HasIO = false;
+      } else {
+        return Fail("bad hasio value: " + HasIOTok);
+      }
       continue;
     }
 

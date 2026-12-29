@@ -9,6 +9,8 @@
 //   2. AllowedIRCheck       — post-cleanup allowed-IR contract (T-402 Lane A)
 //   3. SingleIORootCheck    — dynamic single-IO-root across call graph
 //                             (T-402 Lane A, deferred from Phase 1 T-304)
+//   3b. IOEffectAnalysis    — transitive IO-effect marking threaded into
+//                             NetIR (NetFunction::HasIO; Stage B CORE-1)
 //   4. RefToWirePair        — T& -> (in, out) wire pairs (T-403 Lane B)
 //   5. LinearizeSSA         — δ/ε insertion + Net IR construction
 //                             (T-403 Lane B)
@@ -81,8 +83,8 @@ struct MiddleEndOptions {
 ///
 /// Pass order (mandatory, architecture §2):
 ///   curated -O3 cleanup → allowed-IR check → single-IO-root check →
-///   RefToWirePair → LinearizeSSA → (caller runs NetIRVerifier on the
-///   serialized output).
+///   IO-effect analysis → RefToWirePair → LinearizeSSA → (caller runs
+///   NetIRVerifier on the serialized output).
 ///
 /// The side table provides original reference interfaces, type classes, and
 /// effect summaries keyed by source location (architecture §4.2). It survives
