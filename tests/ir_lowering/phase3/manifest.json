@@ -1,122 +1,1458 @@
 {
   "arith.cpp": {
     "entry_line": 12,
-    "args_cpp": ["0xFFFFFFFFu", "2u", "-5"],
-    "args_ivy": ["0xFFFFFFFF", "2", "0xFFFFFFFB"]
+    "argsets": [
+      {
+        "args_cpp": [
+          "0xFFFFFFFFu",
+          "2u",
+          "-5"
+        ],
+        "args_ivy": [
+          "0xFFFFFFFF",
+          "2",
+          "0xFFFFFFFB"
+        ]
+      }
+    ]
   },
   "bitwise_narrow.cpp": {
     "entry_line": 9,
-    "args_cpp": ["0x89ABCDEF", "0x0F0F0F0F", "200", "-100"],
-    "args_ivy": ["0x89ABCDEF", "0x0F0F0F0F", "200", "0x9C"]
+    "argsets": [
+      {
+        "args_cpp": [
+          "0x89ABCDEF",
+          "0x0F0F0F0F",
+          "200",
+          "-100"
+        ],
+        "args_ivy": [
+          "0x89ABCDEF",
+          "0x0F0F0F0F",
+          "200",
+          "0x9C"
+        ]
+      }
+    ]
   },
   "casts_float.cpp": {
     "entry_line": 13,
-    "args_cpp": ["0x40000000u", "42", "2.0f"],
-    "args_ivy": ["0x40000000", "42", "0x40000000"]
+    "argsets": [
+      {
+        "args_cpp": [
+          "0x40000000u",
+          "42",
+          "2.0f"
+        ],
+        "args_ivy": [
+          "0x40000000",
+          "42",
+          "0x40000000"
+        ]
+      }
+    ]
   },
   "calls.cpp": {
     "entry_line": 21,
-    "args_cpp": ["7u", "3u"],
-    "args_ivy": ["7", "3"]
+    "argsets": [
+      {
+        "args_cpp": [
+          "7u",
+          "3u"
+        ],
+        "args_ivy": [
+          "7",
+          "3"
+        ]
+      }
+    ]
   },
   "diamond_asym.cpp": {
     "entry_line": 9,
-    "args_cpp": ["false", "65u"],
-    "args_ivy": ["0", "65"]
+    "argsets": [
+      {
+        "args_cpp": [
+          "false",
+          "65u"
+        ],
+        "args_ivy": [
+          "0",
+          "65"
+        ]
+      },
+      {
+        "args_cpp": [
+          "true",
+          "65u"
+        ],
+        "args_ivy": [
+          "1",
+          "65"
+        ]
+      }
+    ]
   },
   "diamond_earlyret.cpp": {
     "entry_line": 16,
-    "args_cpp": ["true", "100u", "7u"],
-    "args_ivy": ["1", "100", "7"]
+    "argsets": [
+      {
+        "args_cpp": [
+          "true",
+          "100u",
+          "7u"
+        ],
+        "args_ivy": [
+          "1",
+          "100",
+          "7"
+        ]
+      },
+      {
+        "args_cpp": [
+          "false",
+          "100u",
+          "7u"
+        ],
+        "args_ivy": [
+          "0",
+          "100",
+          "7"
+        ]
+      }
+    ]
   },
   "diamond_elseif.cpp": {
     "entry_line": 9,
-    "args_cpp": ["true", "false", "100u", "7u"],
-    "args_ivy": ["1", "0", "100", "7"]
+    "argsets": [
+      {
+        "args_cpp": [
+          "true",
+          "false",
+          "100u",
+          "7u"
+        ],
+        "args_ivy": [
+          "1",
+          "0",
+          "100",
+          "7"
+        ]
+      },
+      {
+        "args_cpp": [
+          "false",
+          "true",
+          "100u",
+          "7u"
+        ],
+        "args_ivy": [
+          "0",
+          "1",
+          "100",
+          "7"
+        ]
+      },
+      {
+        "args_cpp": [
+          "false",
+          "false",
+          "100u",
+          "7u"
+        ],
+        "args_ivy": [
+          "0",
+          "0",
+          "100",
+          "7"
+        ]
+      }
+    ]
   },
   "diamond_f64.cpp": {
     "entry_line": 12,
-    "args_cpp": ["true", "2.5"],
-    "args_ivy": ["1", "0x4004000000000000"]
+    "argsets": [
+      {
+        "args_cpp": [
+          "true",
+          "2.5"
+        ],
+        "args_ivy": [
+          "1",
+          "0x4004000000000000"
+        ]
+      },
+      {
+        "args_cpp": [
+          "false",
+          "2.5"
+        ],
+        "args_ivy": [
+          "0",
+          "0x4004000000000000"
+        ]
+      }
+    ]
   },
   "diamond_ioarms.cpp": {
     "entry_line": 9,
-    "args_cpp": ["false", "65u"],
-    "args_ivy": ["0", "65"]
+    "argsets": [
+      {
+        "args_cpp": [
+          "false",
+          "65u"
+        ],
+        "args_ivy": [
+          "0",
+          "65"
+        ]
+      },
+      {
+        "args_cpp": [
+          "true",
+          "65u"
+        ],
+        "args_ivy": [
+          "1",
+          "65"
+        ]
+      }
+    ]
   },
   "diamond_laziness.cpp": {
     "entry_line": 10,
-    "args_cpp": ["true", "100u", "0u"],
-    "args_ivy": ["1", "100", "0"]
+    "argsets": [
+      {
+        "args_cpp": [
+          "true",
+          "100u",
+          "0u"
+        ],
+        "args_ivy": [
+          "1",
+          "100",
+          "0"
+        ]
+      },
+      {
+        "args_cpp": [
+          "true",
+          "100u",
+          "7u"
+        ],
+        "args_ivy": [
+          "1",
+          "100",
+          "7"
+        ]
+      }
+    ]
+  },
+  "diamond_mixed_io.cpp": {
+    "entry_line": 13,
+    "argsets": [
+      {
+        "args_cpp": [
+          "true",
+          "49u"
+        ],
+        "args_ivy": [
+          "1",
+          "49"
+        ]
+      },
+      {
+        "args_cpp": [
+          "false",
+          "47u"
+        ],
+        "args_ivy": [
+          "0",
+          "47"
+        ]
+      }
+    ]
+  },
+  "diamond_mixed_io_finish.cpp": {
+    "entry_line": 12,
+    "argsets": [
+      {
+        "args_cpp": [
+          "true",
+          "49u"
+        ],
+        "args_ivy": [
+          "1",
+          "49"
+        ]
+      },
+      {
+        "args_cpp": [
+          "false",
+          "47u"
+        ],
+        "args_ivy": [
+          "0",
+          "47"
+        ]
+      }
+    ]
+  },
+  "diamond_mixed_io_nested.cpp": {
+    "entry_line": 17,
+    "argsets": [
+      {
+        "args_cpp": [
+          "true",
+          "true",
+          "49u"
+        ],
+        "args_ivy": [
+          "1",
+          "1",
+          "49"
+        ]
+      },
+      {
+        "args_cpp": [
+          "true",
+          "false",
+          "47u"
+        ],
+        "args_ivy": [
+          "1",
+          "0",
+          "47"
+        ]
+      },
+      {
+        "args_cpp": [
+          "false",
+          "true",
+          "49u"
+        ],
+        "args_ivy": [
+          "0",
+          "1",
+          "49"
+        ]
+      }
+    ]
+  },
+  "diamond_mixed_io_post.cpp": {
+    "entry_line": 12,
+    "argsets": [
+      {
+        "args_cpp": [
+          "true",
+          "49u"
+        ],
+        "args_ivy": [
+          "1",
+          "49"
+        ]
+      },
+      {
+        "args_cpp": [
+          "false",
+          "47u"
+        ],
+        "args_ivy": [
+          "0",
+          "47"
+        ]
+      }
+    ]
   },
   "diamond_narrow.cpp": {
     "entry_line": 8,
-    "args_cpp": ["true", "-100", "-300"],
-    "args_ivy": ["1", "0x9C", "0xFED4"]
+    "argsets": [
+      {
+        "args_cpp": [
+          "true",
+          "-100",
+          "-300"
+        ],
+        "args_ivy": [
+          "1",
+          "0x9C",
+          "0xFED4"
+        ]
+      },
+      {
+        "args_cpp": [
+          "false",
+          "-100",
+          "-300"
+        ],
+        "args_ivy": [
+          "0",
+          "0x9C",
+          "0xFED4"
+        ]
+      }
+    ]
   },
   "diamond_nested.cpp": {
     "entry_line": 8,
-    "args_cpp": ["true", "false", "100u", "7u"],
-    "args_ivy": ["1", "0", "100", "7"]
+    "argsets": [
+      {
+        "args_cpp": [
+          "true",
+          "false",
+          "100u",
+          "7u"
+        ],
+        "args_ivy": [
+          "1",
+          "0",
+          "100",
+          "7"
+        ]
+      },
+      {
+        "args_cpp": [
+          "true",
+          "true",
+          "100u",
+          "7u"
+        ],
+        "args_ivy": [
+          "1",
+          "1",
+          "100",
+          "7"
+        ]
+      },
+      {
+        "args_cpp": [
+          "false",
+          "false",
+          "100u",
+          "7u"
+        ],
+        "args_ivy": [
+          "0",
+          "0",
+          "100",
+          "7"
+        ]
+      }
+    ]
   },
   "diamond_nested_io.cpp": {
     "entry_line": 11,
-    "args_cpp": ["true", "true", "90u"],
-    "args_ivy": ["1", "1", "90"]
+    "argsets": [
+      {
+        "args_cpp": [
+          "true",
+          "true",
+          "90u"
+        ],
+        "args_ivy": [
+          "1",
+          "1",
+          "90"
+        ]
+      },
+      {
+        "args_cpp": [
+          "true",
+          "false",
+          "90u"
+        ],
+        "args_ivy": [
+          "1",
+          "0",
+          "90"
+        ]
+      },
+      {
+        "args_cpp": [
+          "false",
+          "true",
+          "90u"
+        ],
+        "args_ivy": [
+          "0",
+          "1",
+          "90"
+        ]
+      }
+    ]
   },
   "diamond_phi.cpp": {
     "entry_line": 8,
-    "args_cpp": ["true", "100u", "7u"],
-    "args_ivy": ["1", "100", "7"]
+    "argsets": [
+      {
+        "args_cpp": [
+          "true",
+          "100u",
+          "7u"
+        ],
+        "args_ivy": [
+          "1",
+          "100",
+          "7"
+        ]
+      },
+      {
+        "args_cpp": [
+          "false",
+          "100u",
+          "7u"
+        ],
+        "args_ivy": [
+          "0",
+          "100",
+          "7"
+        ]
+      }
+    ]
   },
   "diamond_purecall.cpp": {
     "entry_line": 13,
-    "args_cpp": ["true", "10u"],
-    "args_ivy": ["1", "10"]
+    "argsets": [
+      {
+        "args_cpp": [
+          "true",
+          "10u"
+        ],
+        "args_ivy": [
+          "1",
+          "10"
+        ]
+      },
+      {
+        "args_cpp": [
+          "false",
+          "10u"
+        ],
+        "args_ivy": [
+          "0",
+          "10"
+        ]
+      }
+    ]
   },
   "entry_as_callee.cpp": {
     "entry_line": 22,
-    "args_cpp": ["7u"],
-    "args_ivy": ["7"]
+    "argsets": [
+      {
+        "args_cpp": [
+          "7u"
+        ],
+        "args_ivy": [
+          "7"
+        ]
+      }
+    ]
   },
   "io_callee.cpp": {
     "entry_line": 17,
-    "args_cpp": ["7u"],
-    "args_ivy": ["7"]
+    "argsets": [
+      {
+        "args_cpp": [
+          "7u"
+        ],
+        "args_ivy": [
+          "7"
+        ]
+      }
+    ]
+  },
+  "io_guarded_arms_print.cpp": {
+    "entry_line": 29,
+    "argsets": [
+      {
+        "args_cpp": [
+          "true"
+        ],
+        "args_ivy": [
+          "1"
+        ]
+      },
+      {
+        "args_cpp": [
+          "false"
+        ],
+        "args_ivy": [
+          "0"
+        ]
+      }
+    ]
+  },
+  "io_guarded_arms_ternary.cpp": {
+    "entry_line": 29,
+    "argsets": [
+      {
+        "args_cpp": [
+          "true"
+        ],
+        "args_ivy": [
+          "1"
+        ]
+      },
+      {
+        "args_cpp": [
+          "false"
+        ],
+        "args_ivy": [
+          "0"
+        ]
+      }
+    ]
+  },
+  "io_guarded_arms_switch.cpp": {
+    "entry_line": 32,
+    "argsets": [
+      {
+        "args_cpp": [
+          "0"
+        ],
+        "args_ivy": [
+          "0"
+        ]
+      },
+      {
+        "args_cpp": [
+          "1"
+        ],
+        "args_ivy": [
+          "1"
+        ]
+      }
+    ]
   },
   "io_chain.cpp": {
     "entry_line": 9,
-    "args_cpp": ["64u", "4u"],
-    "args_ivy": ["64", "4"]
+    "argsets": [
+      {
+        "args_cpp": [
+          "64u",
+          "4u"
+        ],
+        "args_ivy": [
+          "64",
+          "4"
+        ]
+      }
+    ]
   },
   "signed_narrow.cpp": {
     "entry_line": 37,
-    "args_cpp": ["-100", "-300", "7", "-5", "static_cast<std::int32_t>(0xFF13579Bu)"],
-    "args_ivy": ["0x9C", "0xFED4", "7", "0xFFFB", "0xFF13579B"]
+    "argsets": [
+      {
+        "args_cpp": [
+          "-100",
+          "-300",
+          "7",
+          "-5",
+          "static_cast<std::int32_t>(0xFF13579Bu)"
+        ],
+        "args_ivy": [
+          "0x9C",
+          "0xFED4",
+          "7",
+          "0xFFFB",
+          "0xFF13579B"
+        ]
+      }
+    ]
   },
   "f64_drop.cpp": {
     "entry_line": 19,
-    "args_cpp": ["-6", "0xABCu"],
-    "args_ivy": ["0xFFFFFFFA", "0xABC"]
+    "argsets": [
+      {
+        "args_cpp": [
+          "-6",
+          "0xABCu"
+        ],
+        "args_ivy": [
+          "0xFFFFFFFA",
+          "0xABC"
+        ]
+      }
+    ]
   },
   "f64_args.cpp": {
     "entry_line": 13,
-    "args_cpp": ["1.5", "-6"],
-    "args_ivy": ["0x3FF8000000000000", "0xFFFFFFFA"]
+    "argsets": [
+      {
+        "args_cpp": [
+          "1.5",
+          "-6"
+        ],
+        "args_ivy": [
+          "0x3FF8000000000000",
+          "0xFFFFFFFA"
+        ]
+      }
+    ]
   },
   "fcmp_unordered.cpp": {
     "entry_line": 24,
-    "args_cpp": ["0.0", "2.0", "1.5", "-2.0"],
-    "args_ivy": ["0x0000000000000000", "0x4000000000000000", "0x3FF8000000000000", "0xC000000000000000"]
+    "argsets": [
+      {
+        "args_cpp": [
+          "0.0",
+          "2.0",
+          "1.5",
+          "-2.0"
+        ],
+        "args_ivy": [
+          "0x0000000000000000",
+          "0x4000000000000000",
+          "0x3FF8000000000000",
+          "0xC000000000000000"
+        ]
+      }
+    ]
   },
   "pure_entry.cpp": {
     "entry_line": 17,
-    "args_cpp": ["7u"],
-    "args_ivy": ["7"]
+    "argsets": [
+      {
+        "args_cpp": [
+          "7u"
+        ],
+        "args_ivy": [
+          "7"
+        ]
+      }
+    ]
   },
   "bool_ops.cpp": {
     "entry_line": 14,
-    "args_cpp": ["true", "false"],
-    "args_ivy": ["1", "0"]
+    "argsets": [
+      {
+        "args_cpp": [
+          "true",
+          "false"
+        ],
+        "args_ivy": [
+          "1",
+          "0"
+        ]
+      }
+    ]
+  },
+  "loop_for.cpp": {
+    "entry_line": 11,
+    "argsets": [
+      {
+        "args_cpp": [
+          "5u"
+        ],
+        "args_ivy": [
+          "5"
+        ]
+      },
+      {
+        "args_cpp": [
+          "0u"
+        ],
+        "args_ivy": [
+          "0"
+        ]
+      },
+      {
+        "args_cpp": [
+          "255u"
+        ],
+        "args_ivy": [
+          "255"
+        ]
+      }
+    ]
+  },
+  "loop_while.cpp": {
+    "entry_line": 8,
+    "argsets": [
+      {
+        "args_cpp": [
+          "7u"
+        ],
+        "args_ivy": [
+          "7"
+        ]
+      },
+      {
+        "args_cpp": [
+          "0u"
+        ],
+        "args_ivy": [
+          "0"
+        ]
+      }
+    ]
+  },
+  "loop_do_while.cpp": {
+    "entry_line": 10,
+    "argsets": [
+      {
+        "args_cpp": [
+          "5u"
+        ],
+        "args_ivy": [
+          "5"
+        ]
+      },
+      {
+        "args_cpp": [
+          "0u"
+        ],
+        "args_ivy": [
+          "0"
+        ]
+      }
+    ]
+  },
+  "loop_nested.cpp": {
+    "entry_line": 10,
+    "argsets": [
+      {
+        "args_cpp": [
+          "3u",
+          "4u"
+        ],
+        "args_ivy": [
+          "3",
+          "4"
+        ]
+      },
+      {
+        "args_cpp": [
+          "0u",
+          "4u"
+        ],
+        "args_ivy": [
+          "0",
+          "4"
+        ]
+      },
+      {
+        "args_cpp": [
+          "2u",
+          "0u"
+        ],
+        "args_ivy": [
+          "2",
+          "0"
+        ]
+      }
+    ]
+  },
+  "loop_break_continue.cpp": {
+    "entry_line": 14,
+    "argsets": [
+      {
+        "args_cpp": [
+          "5u"
+        ],
+        "args_ivy": [
+          "5"
+        ]
+      },
+      {
+        "args_cpp": [
+          "30u"
+        ],
+        "args_ivy": [
+          "30"
+        ]
+      },
+      {
+        "args_cpp": [
+          "200u"
+        ],
+        "args_ivy": [
+          "200"
+        ]
+      }
+    ]
+  },
+  "loop_narrow.cpp": {
+    "entry_line": 11,
+    "argsets": [
+      {
+        "args_cpp": [
+          "5u"
+        ],
+        "args_ivy": [
+          "5"
+        ]
+      },
+      {
+        "args_cpp": [
+          "300u"
+        ],
+        "args_ivy": [
+          "300"
+        ]
+      }
+    ]
+  },
+  "loop_f64.cpp": {
+    "entry_line": 10,
+    "argsets": [
+      {
+        "args_cpp": [
+          "5u"
+        ],
+        "args_ivy": [
+          "5"
+        ]
+      },
+      {
+        "args_cpp": [
+          "7u"
+        ],
+        "args_ivy": [
+          "7"
+        ]
+      }
+    ]
+  },
+  "loop_io.cpp": {
+    "entry_line": 13,
+    "argsets": [
+      {
+        "args_cpp": [
+          "3u"
+        ],
+        "args_ivy": [
+          "3"
+        ]
+      },
+      {
+        "args_cpp": [
+          "0u"
+        ],
+        "args_ivy": [
+          "0"
+        ]
+      }
+    ]
+  },
+  "loop_io_conditional.cpp": {
+    "entry_line": 15,
+    "argsets": [
+      {
+        "args_cpp": [
+          "5u"
+        ],
+        "args_ivy": [
+          "5"
+        ]
+      },
+      {
+        "args_cpp": [
+          "6u"
+        ],
+        "args_ivy": [
+          "6"
+        ]
+      },
+      {
+        "args_cpp": [
+          "0u"
+        ],
+        "args_ivy": [
+          "0"
+        ]
+      },
+      {
+        "args_cpp": [
+          "1u"
+        ],
+        "args_ivy": [
+          "1"
+        ]
+      }
+    ]
+  },
+  "loop_laziness.cpp": {
+    "entry_line": 17,
+    "argsets": [
+      {
+        "args_cpp": [
+          "true",
+          "41u"
+        ],
+        "args_ivy": [
+          "1",
+          "41"
+        ]
+      },
+      {
+        "args_cpp": [
+          "true",
+          "0u"
+        ],
+        "args_ivy": [
+          "1",
+          "0"
+        ]
+      }
+    ]
+  },
+  "recursion_fib.cpp": {
+    "entry_line": 15,
+    "argsets": [
+      {
+        "args_cpp": [
+          "7u"
+        ],
+        "args_ivy": [
+          "7"
+        ]
+      },
+      {
+        "args_cpp": [
+          "0u"
+        ],
+        "args_ivy": [
+          "0"
+        ]
+      },
+      {
+        "args_cpp": [
+          "10u"
+        ],
+        "args_ivy": [
+          "10"
+        ]
+      }
+    ]
+  },
+  "recursion_fact.cpp": {
+    "entry_line": 14,
+    "argsets": [
+      {
+        "args_cpp": [
+          "5u"
+        ],
+        "args_ivy": [
+          "5"
+        ]
+      },
+      {
+        "args_cpp": [
+          "0u"
+        ],
+        "args_ivy": [
+          "0"
+        ]
+      },
+      {
+        "args_cpp": [
+          "7u"
+        ],
+        "args_ivy": [
+          "7"
+        ]
+      }
+    ]
+  },
+  "recursion_gcd.cpp": {
+    "entry_line": 15,
+    "argsets": [
+      {
+        "args_cpp": [
+          "12u",
+          "18u"
+        ],
+        "args_ivy": [
+          "12",
+          "18"
+        ]
+      },
+      {
+        "args_cpp": [
+          "7u",
+          "0u"
+        ],
+        "args_ivy": [
+          "7",
+          "0"
+        ]
+      },
+      {
+        "args_cpp": [
+          "255u",
+          "105u"
+        ],
+        "args_ivy": [
+          "255",
+          "105"
+        ]
+      }
+    ]
+  },
+  "recursion_mutual.cpp": {
+    "entry_line": 21,
+    "argsets": [
+      {
+        "args_cpp": [
+          "7u"
+        ],
+        "args_ivy": [
+          "7"
+        ]
+      },
+      {
+        "args_cpp": [
+          "8u"
+        ],
+        "args_ivy": [
+          "8"
+        ]
+      },
+      {
+        "args_cpp": [
+          "0u"
+        ],
+        "args_ivy": [
+          "0"
+        ]
+      }
+    ]
+  },
+  "recursion_pure_entry.cpp": {
+    "entry_line": 14,
+    "argsets": [
+      {
+        "args_cpp": [
+          "5u"
+        ],
+        "args_ivy": [
+          "5"
+        ]
+      },
+      {
+        "args_cpp": [
+          "0u"
+        ],
+        "args_ivy": [
+          "0"
+        ]
+      }
+    ]
+  },
+  "recursion_laziness.cpp": {
+    "entry_line": 19,
+    "argsets": [
+      {
+        "args_cpp": [
+          "true",
+          "41u"
+        ],
+        "args_ivy": [
+          "1",
+          "41"
+        ]
+      },
+      {
+        "args_cpp": [
+          "true",
+          "0u"
+        ],
+        "args_ivy": [
+          "1",
+          "0"
+        ]
+      }
+    ]
+  },
+  "laziness_guarded_div.cpp": {
+    "entry_line": 11,
+    "argsets": [
+      {
+        "args_cpp": [
+          "false",
+          "100u",
+          "0u"
+        ],
+        "args_ivy": [
+          "0",
+          "100",
+          "0"
+        ]
+      },
+      {
+        "args_cpp": [
+          "true",
+          "100u",
+          "7u"
+        ],
+        "args_ivy": [
+          "1",
+          "100",
+          "7"
+        ]
+      }
+    ]
+  },
+  "laziness_shortcircuit_and.cpp": {
+    "entry_line": 10,
+    "argsets": [
+      {
+        "args_cpp": [
+          "100u",
+          "0u"
+        ],
+        "args_ivy": [
+          "100",
+          "0"
+        ]
+      },
+      {
+        "args_cpp": [
+          "100u",
+          "7u"
+        ],
+        "args_ivy": [
+          "100",
+          "7"
+        ]
+      }
+    ]
+  },
+  "laziness_shortcircuit_or.cpp": {
+    "entry_line": 14,
+    "argsets": [
+      {
+        "args_cpp": [
+          "true",
+          "5u"
+        ],
+        "args_ivy": [
+          "1",
+          "5"
+        ]
+      }
+    ]
+  },
+  "laziness_ternary.cpp": {
+    "entry_line": 11,
+    "argsets": [
+      {
+        "args_cpp": [
+          "false",
+          "100u",
+          "0u"
+        ],
+        "args_ivy": [
+          "0",
+          "100",
+          "0"
+        ]
+      },
+      {
+        "args_cpp": [
+          "true",
+          "100u",
+          "7u"
+        ],
+        "args_ivy": [
+          "1",
+          "100",
+          "7"
+        ]
+      }
+    ]
+  },
+  "select_safe.cpp": {
+    "entry_line": 18,
+    "argsets": [
+      {
+        "args_cpp": [
+          "true",
+          "100u",
+          "37u"
+        ],
+        "args_ivy": [
+          "1",
+          "100",
+          "37"
+        ]
+      },
+      {
+        "args_cpp": [
+          "false",
+          "100u",
+          "37u"
+        ],
+        "args_ivy": [
+          "0",
+          "100",
+          "37"
+        ]
+      },
+      {
+        "args_cpp": [
+          "true",
+          "10u",
+          "20u"
+        ],
+        "args_ivy": [
+          "1",
+          "10",
+          "20"
+        ]
+      },
+      {
+        "args_cpp": [
+          "false",
+          "10u",
+          "200u"
+        ],
+        "args_ivy": [
+          "0",
+          "10",
+          "200"
+        ]
+      }
+    ]
+  },
+  "switch_dense.cpp": {
+    "entry_line": 15,
+    "argsets": [
+      {
+        "args_cpp": [
+          "0u"
+        ],
+        "args_ivy": [
+          "0"
+        ]
+      },
+      {
+        "args_cpp": [
+          "1u"
+        ],
+        "args_ivy": [
+          "1"
+        ]
+      },
+      {
+        "args_cpp": [
+          "2u"
+        ],
+        "args_ivy": [
+          "2"
+        ]
+      },
+      {
+        "args_cpp": [
+          "3u"
+        ],
+        "args_ivy": [
+          "3"
+        ]
+      },
+      {
+        "args_cpp": [
+          "77u"
+        ],
+        "args_ivy": [
+          "77"
+        ]
+      }
+    ]
+  },
+  "switch_sparse.cpp": {
+    "entry_line": 11,
+    "argsets": [
+      {
+        "args_cpp": [
+          "1u"
+        ],
+        "args_ivy": [
+          "1"
+        ]
+      },
+      {
+        "args_cpp": [
+          "100u"
+        ],
+        "args_ivy": [
+          "100"
+        ]
+      },
+      {
+        "args_cpp": [
+          "10000u"
+        ],
+        "args_ivy": [
+          "10000"
+        ]
+      },
+      {
+        "args_cpp": [
+          "5u"
+        ],
+        "args_ivy": [
+          "5"
+        ]
+      }
+    ]
+  },
+  "switch_default_only.cpp": {
+    "entry_line": 11,
+    "argsets": [
+      {
+        "args_cpp": [
+          "0u"
+        ],
+        "args_ivy": [
+          "0"
+        ]
+      },
+      {
+        "args_cpp": [
+          "42u"
+        ],
+        "args_ivy": [
+          "42"
+        ]
+      }
+    ]
+  },
+  "switch_io_arms.cpp": {
+    "entry_line": 14,
+    "argsets": [
+      {
+        "args_cpp": [
+          "0u"
+        ],
+        "args_ivy": [
+          "0"
+        ]
+      },
+      {
+        "args_cpp": [
+          "1u"
+        ],
+        "args_ivy": [
+          "1"
+        ]
+      },
+      {
+        "args_cpp": [
+          "2u"
+        ],
+        "args_ivy": [
+          "2"
+        ]
+      },
+      {
+        "args_cpp": [
+          "9u"
+        ],
+        "args_ivy": [
+          "9"
+        ]
+      }
+    ]
   }
 }

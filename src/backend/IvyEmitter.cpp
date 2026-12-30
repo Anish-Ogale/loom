@@ -8,6 +8,7 @@
 #include "IvyEmitter.h"
 
 #include <algorithm>
+#include <map>
 #include <set>
 #include <sstream>
 
@@ -46,6 +47,27 @@ struct NetEmitter {
   /// Current implicit IO-context wire name (see IvyEmitter.h contract).
   /// Only meaningful when KeepIO is true.
   std::string CurIO;
+  /// IO-chain continuation redirects (Stage B Core 2 Inc 3, mixed IO).
+  /// NetIR cannot route effect-token wires through Branch nodes (the
+  /// verifier's LOOM-VER-131 fixes Branch arity to condition + arm
+  /// params/returns), so the middle-end chains the token wire ACROSS an
+  /// IO-arm Branch directly: the pre-branch token wire is consumed by the
+  /// post-branch IO op. The emitter, which models the through-arm flow
+  /// implicitly, maps the pre-branch wire name to the post-branch context
+  /// name (NextIO) here; resolveIOChain follows the map transitively
+  /// (sequential IO-arm Branches with no intervening IO op).
+  std::map<std::string, std::string> IOContinuation;
+  /// Resolves a NetIR token wire name through the IO-continuation
+  /// redirects to the emitter's actual current-context name (identity
+  /// when no IO-arm Branch precedes — existing chains are unaffected).
+  std::string resolveIOChain(std::string Name) const {
+    auto It = IOContinuation.find(Name);
+    while (It != IOContinuation.end()) {
+      Name = It->second;
+      It = IOContinuation.find(Name);
+    }
+    return Name;
+  }
   /// io_in / io_out portal wire names (only when KeepIO).
   std::string IOIn, IOOut;
   /// Collected portal wires.
@@ -291,7 +313,10 @@ struct NetEmitter {
     case NetNodeKind::IOPrintByte: {
       if (N.InputWires.size() != 2 || N.OutputWires.size() != 1)
         return fail("LOOM-BE-020", "io_print_* arity mismatch");
-      if (W(N.InputWires[0]) != CurIO)
+      // Mixed-IO continuation: the NetIR token wire may name the pre-branch
+      // wire of a preceding IO-arm Branch; resolve it through the
+      // IO-continuation redirects (identity for ordinary chains).
+      if (resolveIOChain(W(N.InputWires[0])) != CurIO)
         return fail("LOOM-BE-021", "IoToken chain discontinuity at "
                                         "io_print_* (token input is not the "
                                         "current IO context wire)");
@@ -306,7 +331,7 @@ struct NetEmitter {
     case NetNodeKind::IOFlush: {
       if (N.InputWires.size() != 1 || N.OutputWires.size() != 1)
         return fail("LOOM-BE-020", "io_flush arity mismatch");
-      if (W(N.InputWires[0]) != CurIO)
+      if (resolveIOChain(W(N.InputWires[0])) != CurIO)
         return fail("LOOM-BE-021", "IoToken chain discontinuity at io_flush");
       // root:io:flush is 1-in-1-out: split form, eraser-padded (verified
       // against upstream :root::IO::flush emission).
@@ -340,16 +365,16 @@ struct NetEmitter {
                       "IoToken-typed call args are not yet supported "
                       "(explicit token flow across call boundaries); see "
                       "phase-3 summary blocked-scope record");
-      if (Callee->ReturnTypes.size() > 1)
+      if (Callee->ReturnTypes.size() != N.OutputWires.size())
         return fail("LOOM-BE-034",
-                    "multi-result calls are not representable in loom-net-ir "
-                    "v1 (Call nodes carry a single output wire)");
-      if (Callee->ReturnTypes.size() == 1 && N.OutputWires.empty())
-        return fail("LOOM-BE-034", "call result wire missing");
-      if (Callee->ReturnTypes.empty() && !N.OutputWires.empty())
-        return fail("LOOM-BE-034",
-                    "void call carries a placeholder output wire (middle-end "
-                    "LOOM-MID void-call cleanup pending)");
+                    "call result wire count " +
+                        std::to_string(N.OutputWires.size()) +
+                        " != callee return count " +
+                        std::to_string(Callee->ReturnTypes.size()) +
+                        (Callee->ReturnTypes.size() > 1
+                             ? " (multi-result calls carry one output wire "
+                               "per return — loop sub-net calls)"
+                             : ""));
       for (const NetType &T : Callee->ReturnTypes)
         if (T.kind() == NetTypeKind::EffectToken)
           return fail("LOOM-BE-033", "IoToken-typed call results are not yet "
@@ -408,8 +433,18 @@ struct NetEmitter {
       Slots.push_back(buildTree(ResultWires));
       Out << "ivm:graft[:loom:" << ivySafeName(N.CalleeName) << "] = "
           << chainSlots(Slots) << "\n";
-      if (Callee->HasIO)
+      if (Callee->HasIO) {
+        // Mixed-IO continuation (Stage B Core 2 Inc 3 Step 2.1, loop calls):
+        // the NetIR token chain skips this Call (Call nodes carry no token
+        // wires — LOOM-VER-123), so a post-call IO op names the PRE-call
+        // wire as its token input. Redirect that name to the post-call
+        // context so the LOOM-BE-021 chain checks accept the continuation;
+        // the emitted wiring itself is unchanged (the graft mirror pair
+        // already links CurIO -> callee io_in and NextIO <- callee io_out).
+        // Mirrors the Branch path's redirect exactly.
+        IOContinuation[CurIO] = NextIO;
         CurIO = NextIO;
+      }
       return true;
     }
     case NetNodeKind::Branch: {
@@ -553,8 +588,18 @@ struct NetEmitter {
       Out << W(N.InputWires[0]) << " = ivm:ext:merge[ivm:branch](ivm:branch[:loom:"
           << ivySafeName(N.SubNets[0]) << ",:loom:"
           << ivySafeName(N.SubNets[1]) << "] " << CtxTree << ")\n";
-      if (ArmHasIO)
+      if (ArmHasIO) {
+        // Mixed-IO continuation (Stage B Core 2 Inc 3): the NetIR token
+        // chain skips this Branch (Branch nodes carry no token wires —
+        // LOOM-VER-131), so a post-branch IO op names the PRE-branch wire
+        // (the current CurIO name) as its token input. Redirect that name
+        // to the post-branch context so the LOOM-BE-021 chain checks
+        // accept the continuation; the emitted wiring itself is unchanged
+        // (the CTX_TREE pair already links CurIO -> arm io_in and NextIO
+        // <- arm io_out, and post-branch ops emit on the CurIO name).
+        IOContinuation[CurIO] = NextIO;
         CurIO = NextIO;
+      }
       return true;
     }
     case NetNodeKind::Loop:
@@ -725,9 +770,20 @@ struct NetEmitter {
         continue; // interface boundary; no statement
       }
       if (KeepIO && N.Kind == NetNodeKind::IOFinish) {
-        if (N.InputWires.size() != 1 || wireName(N.InputWires[0]) != CurIO)
+        if (N.InputWires.size() != 1)
+          return fail("LOOM-BE-021", "io_finish must have exactly 1 input");
+        // Mixed-IO continuation: the NetIR token wire may name the
+        // pre-branch wire of a preceding IO-arm Branch; resolve it through
+        // the IO-continuation redirects (identity for ordinary chains).
+        if (resolveIOChain(wireName(N.InputWires[0])) != CurIO)
           return fail("LOOM-BE-021", "IoToken chain discontinuity at io_finish");
-        IOOut = wireName(N.InputWires[0]);
+        // IOOut is the emitter's actual current context name: for ordinary
+        // chains it equals the input wire name (enforced above); directly
+        // after an IO-arm Branch it is the Branch's NextIO — where the
+        // token genuinely exits the net (the NetIR input wire still names
+        // the pre-branch wire, which the Branch's CTX_TREE pair already
+        // links to the arm's io_in portal).
+        IOOut = CurIO;
         SawFinish = true;
         continue; // interface boundary; no statement
       }

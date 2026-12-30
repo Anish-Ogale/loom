@@ -735,6 +735,108 @@ struct Verifier {
     }
   }
 
+  // --- Rule: Call node well-formedness (Stage B Core 2 Inc 3 Step 2.1) ---
+  // Call nodes now include recursive calls (direct/mutual recursion and
+  // loop sub-net self-calls via lazy ivm:graft) and multi-result calls
+  // (loop sub-nets return one value per live-out slot). Checks:
+  //   LOOM-VER-140: the callee name must be non-empty and resolve to a
+  //                 function in the module (recursive call validity)
+  //   LOOM-VER-141: InputWires count must equal the callee's ParamTypes
+  //                 count and OutputWires count must equal its ReturnTypes
+  //                 count (loop sub-net arity: params match call args)
+  //   LOOM-VER-142: wire types must match the callee signature elementwise
+  //                 in STORAGE type (kind + width; signedness is an op-level
+  //                 interpretation over identical n32 storage, so it is not
+  //                 compared) — loop-carried phi type consistency
+  void checkCallWellFormedness(const NetModule &M) {
+    auto SameStorage = [](const NetType &A, const NetType &B) {
+      // Bool is stored as an n32 0/1 cell (NetIR.h: "Bool: n32 0/1"), so it
+      // is storage-compatible with a full-width N32 cell; signedness is an
+      // op-level interpretation over identical storage and is not compared.
+      auto Class = [](const NetType &T) {
+        return T.kind() == NetTypeKind::Bool ? NetTypeKind::N32 : T.kind();
+      };
+      auto Width = [](const NetType &T) {
+        return T.kind() == NetTypeKind::Bool ? 32u : T.bitWidth();
+      };
+      if (Class(A) != Class(B))
+        return false;
+      if (Class(A) == NetTypeKind::N32)
+        return Width(A) == Width(B);
+      return true; // F32/F64/...: kind equality is storage equality
+    };
+    for (const NetFunction &F : M.Functions) {
+      std::map<std::uint32_t, const NetWire *> Wires;
+      for (const NetWire &W : F.Wires)
+        Wires[W.Id] = &W;
+      for (const NetNode &N : F.Nodes) {
+        if (N.Kind != NetNodeKind::Call)
+          continue;
+        const std::string Ctx =
+            F.QualifiedName + " node " + std::to_string(N.Id);
+        // LOOM-VER-140: callee must resolve (recursive call validity)
+        if (N.CalleeName.empty()) {
+          error("LOOM-VER-140", "Call node has an empty callee name", Ctx);
+          continue;
+        }
+        const NetFunction *Callee = M.findFunction(N.CalleeName);
+        if (!Callee) {
+          error("LOOM-VER-140",
+                "Call callee '" + N.CalleeName +
+                    "' does not resolve to a function in the module",
+                Ctx);
+          continue;
+        }
+        // LOOM-VER-141: arity (loop sub-net params match call args)
+        if (N.InputWires.size() != Callee->ParamTypes.size()) {
+          error("LOOM-VER-141",
+                "Call arg count " + std::to_string(N.InputWires.size()) +
+                    " != callee '" + N.CalleeName + "' param count " +
+                    std::to_string(Callee->ParamTypes.size()),
+                Ctx);
+        }
+        if (N.OutputWires.size() != Callee->ReturnTypes.size()) {
+          error("LOOM-VER-141",
+                "Call result count " + std::to_string(N.OutputWires.size()) +
+                    " != callee '" + N.CalleeName + "' return count " +
+                    std::to_string(Callee->ReturnTypes.size()),
+                Ctx);
+        }
+        // LOOM-VER-142: storage-type consistency (loop-carried phi types)
+        for (size_t I = 0; I < Callee->ParamTypes.size() &&
+                            I < N.InputWires.size();
+             ++I) {
+          auto It = Wires.find(N.InputWires[I]);
+          if (It != Wires.end() &&
+              !SameStorage(It->second->Type, Callee->ParamTypes[I])) {
+            error("LOOM-VER-142",
+                  "Call arg wire " + std::to_string(N.InputWires[I]) +
+                      " (slot " + std::to_string(I) + ") has storage type " +
+                      It->second->Type.str() + " but callee '" +
+                      N.CalleeName + "' param " + std::to_string(I) +
+                      " has type " + Callee->ParamTypes[I].str(),
+                  Ctx);
+          }
+        }
+        for (size_t I = 0; I < Callee->ReturnTypes.size() &&
+                            I < N.OutputWires.size();
+             ++I) {
+          auto It = Wires.find(N.OutputWires[I]);
+          if (It != Wires.end() &&
+              !SameStorage(It->second->Type, Callee->ReturnTypes[I])) {
+            error("LOOM-VER-142",
+                  "Call result wire " + std::to_string(N.OutputWires[I]) +
+                      " (slot " + std::to_string(I) + ") has storage type " +
+                      It->second->Type.str() + " but callee '" +
+                      N.CalleeName + "' return " + std::to_string(I) +
+                      " has type " + Callee->ReturnTypes[I].str(),
+                  Ctx);
+          }
+        }
+      }
+    }
+  }
+
   // --- Rule: no duplicate function names ---
   void checkUniqueFunctionNames(const NetModule &M) {
     std::set<std::string> Names;
@@ -874,6 +976,137 @@ struct Verifier {
       }
     }
   }
+// --- Rule: guarded-arm ownership / no guard bypass (Stage B Core 2
+  // Inc 3 Step 2.5) ---
+  // A function that appears in any Branch node's SubNets is an arm
+  // sub-net: it is entered ONLY through its guarding Branch (guarded
+  // evaluation, spec §6.8). It must never be the callee of a Call node —
+  // a call to an arm sub-net would bypass the guard and execute the arm
+  // unconditionally. Symmetrically, loop sub-nets (recursive Call
+  // callees) are never Branch arms: the back-edge arm OWNS the recursive
+  // call edge, never the reverse (loop/back-edge ownership).
+  // (Switch arity note: multi-way switches lower to chains of binary
+  // Branch nodes — lowerOneSwitch in MiddleEndPipeline.cpp documents the
+  // chained-binary vs N+1-arm choice — so switch lowering introduces no
+  // new node shapes and the existing LOOM-VER-131 binary-arity rule
+  // covers every switch-derived Branch; no new switch arity rules are
+  // needed.)
+  void checkArmOwnership(const NetModule &M) {
+    std::set<std::string> ArmSubNets;
+    for (const NetFunction &F : M.Functions)
+      for (const NetNode &N : F.Nodes)
+        if (N.Kind == NetNodeKind::Branch)
+          for (const std::string &S : N.SubNets)
+            ArmSubNets.insert(S);
+    for (const NetFunction &F : M.Functions)
+      for (const NetNode &N : F.Nodes) {
+        if (N.Kind != NetNodeKind::Call)
+          continue;
+        if (ArmSubNets.count(N.CalleeName))
+          error("LOOM-VER-151",
+                "Call targets Branch arm sub-net '" + N.CalleeName +
+                    "' (guard bypass: arm sub-nets are entered only "
+                    "through their guarding Branch, spec §6.8)",
+                F.QualifiedName + " node " + std::to_string(N.Id));
+      }
+  }
+
+  // --- Rule: IoToken wire endpoint conservation (Stage B Core 2 Inc 3
+  // Step 2.5) ---
+  // An EffectToken-typed wire may only connect IO-interface ports:
+  //   producer ∈ {io_start, io_print_char, io_print_byte, io_flush,
+  //               io_read_byte, io_read_char, arg}
+  //   consumer ∈ {io_print_char, io_print_byte, io_flush, io_read_byte,
+  //               io_read_char, io_finish}
+  // The token is a linear, strictly-ordered capability (spec §4.2.5/6,
+  // §6.3): it must never flow into arithmetic, branch, const, dup/erase,
+  // or return ports (Call ports are already forbidden by LOOM-VER-123;
+  // this rule closes every remaining node kind). IoToken conservation
+  // across loop iterations holds because loop back-edges are Call nodes
+  // (VER-123) and IO-bearing arms carry the token only through
+  // io_start/io_finish marker portals INSIDE the arm sub-nets — never
+  // through Branch ports.
+  void checkIoTokenWireEndpoints(const NetFunction &F) {
+    auto IsTokenProducer = [](NetNodeKind K) {
+      switch (K) {
+      case NetNodeKind::IOStart:
+      case NetNodeKind::IOPrintChar:
+      case NetNodeKind::IOPrintByte:
+      case NetNodeKind::IOFlush:
+      case NetNodeKind::IOReadByte:
+      case NetNodeKind::IOReadChar:
+      case NetNodeKind::Argument:
+        return true;
+      default:
+        return false;
+      }
+    };
+    auto IsTokenConsumer = [](NetNodeKind K) {
+      switch (K) {
+      case NetNodeKind::IOPrintChar:
+      case NetNodeKind::IOPrintByte:
+      case NetNodeKind::IOFlush:
+      case NetNodeKind::IOReadByte:
+      case NetNodeKind::IOReadChar:
+      case NetNodeKind::IOFinish:
+        return true;
+      default:
+        return false;
+      }
+    };
+    std::map<std::uint32_t, const NetNode *> Nodes;
+    for (const NetNode &N : F.Nodes)
+      Nodes[N.Id] = &N;
+    for (const NetWire &W : F.Wires) {
+      if (W.Type.kind() != NetTypeKind::EffectToken)
+        continue;
+      const std::string Ctx =
+          F.QualifiedName + " wire " + std::to_string(W.Id);
+      auto PIt = Nodes.find(W.Producer.NodeId);
+      if (PIt != Nodes.end() && !IsTokenProducer(PIt->second->Kind))
+        error("LOOM-VER-150",
+              "IoToken wire produced by non-IO node kind " +
+                  std::string(toString(PIt->second->Kind)) +
+                  " (token conservation: tokens flow only between "
+                  "IO-interface ports, spec §6.3)",
+              Ctx);
+      auto CIt = Nodes.find(W.Consumer.NodeId);
+      if (CIt != Nodes.end() && !IsTokenConsumer(CIt->second->Kind))
+        error("LOOM-VER-150",
+              "IoToken wire consumed by non-IO node kind " +
+                  std::string(toString(CIt->second->Kind)) +
+                  " (token conservation: tokens flow only between "
+                  "IO-interface ports, spec §6.3)",
+              Ctx);
+    }
+  }
+
+  // --- Rule: no IO re-rooting under direct self-recursion (Stage B Core
+  // 2 Inc 3 Step 2.5) ---
+  // A function that calls ITSELF (direct recursion) is re-entered
+  // dynamically, so it must not contain an io_start node: the single
+  // dynamic IO root rule (spec §6.3 item 3) would be violated on the
+  // second entry. The middle-end enforces the same rule upstream
+  // (LOOM-MID-042/043); this is the independent NetIR-level check.
+  // IO-bearing loop arms carry io_start/io_finish MARKER portals in
+  // separate arm sub-nets, which are not self-calling, so valid loop
+  // lowerings are unaffected.
+  void checkNoIORerootingUnderSelfRecursion(const NetFunction &F) {
+    bool HasSelfCall = false;
+    bool HasIOStart = false;
+    for (const NetNode &N : F.Nodes) {
+      if (N.Kind == NetNodeKind::Call && N.CalleeName == F.QualifiedName)
+        HasSelfCall = true;
+      if (N.Kind == NetNodeKind::IOStart)
+        HasIOStart = true;
+    }
+    if (HasSelfCall && HasIOStart)
+      error("LOOM-VER-152",
+            "function contains both a direct self-recursive Call and an "
+            "io_start node (single dynamic IO root violated on "
+            "re-entry, spec §6.3 item 3)",
+            F.QualifiedName);
+  }
 };
 
 } // namespace
@@ -910,10 +1143,14 @@ VerifierResult verifyNetModule(const NetModule &M) {
     V.checkSupportedNodeKinds(F);
     V.checkReturnDefinesOutputs(F);
     V.checkConstValues(F);
+    V.checkIoTokenWireEndpoints(F);
+    V.checkNoIORerootingUnderSelfRecursion(F);
   }
   V.checkDeterminism(M);
   V.checkIOEffectMarking(M);
   V.checkBranchWellFormedness(M);
+  V.checkCallWellFormedness(M);
+  V.checkArmOwnership(M);
   V.Result.Valid = V.Result.Diags.empty();
   return V.Result;
 }

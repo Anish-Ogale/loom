@@ -252,3 +252,13 @@ add_test(NAME phase3-corpus
           ${CMAKE_SOURCE_DIR}/scripts/run_phase3_corpus.py
           ${LOOM_CTEST_CORPUS_OUT}/phase3)
 set_tests_properties(phase3-corpus PROPERTIES TIMEOUT 1800)
+# phase3-negative: fail-closed clean-reject gate for the Phase 3 NEGATIVE
+# tests (deliberately absent from manifest.json) — Watchdog Core 2 Inc 3
+# Finding 4. Each must exit exactly 1 with its expected LOOM-MID-*
+# diagnostic and write no .netir artifact; see
+# scripts/run_phase3_negative.py docstring.
+add_test(NAME phase3-negative
+  COMMAND ${Python3_EXECUTABLE}
+          ${CMAKE_SOURCE_DIR}/scripts/run_phase3_negative.py
+          ${LOOM_CTEST_CORPUS_OUT}/phase3-negative)
+set_tests_properties(phase3-negative PROPERTIES TIMEOUT 600)

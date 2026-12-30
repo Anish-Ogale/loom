@@ -217,34 +217,41 @@ Recorded 2026-12-28 (Stage A closeout) from the pinned upstream VineLang/vine @ 
 
 ### 5.9.1 Concrete Loom structuring algorithm (Stage B Core 2, 2026-12-28)
 
-> **Implementation status (updated 2026-12-28, Stage B Core 2 Increment 2):**
+> **Implementation status (updated 2026-12-29, Stage B Core 2 Increment 3):**
 > The NetIR data model (`SubNets` as qualified-name strings), independent
-> verifier rules (LOOM-VER-130..135 for Branch well-formedness), Ivy emitter
-> Branch emission (`ivm:ext:merge[ivm:branch]` with `[else, then]` Vine swap
-> order, implicit IO threading via the CTX_TREE leading slot), **and** the
-> middle-end S1–S4 structuring producer are **implemented and Watchdog-audited**.
+> verifier rules (LOOM-VER-130..135 for Branch well-formedness, VER-140..142
+> for Call well-formedness, VER-150..152 for IoToken/loop/recursion rules),
+> Ivy emitter Branch emission (`ivm:ext:merge[ivm:branch]` with `[else, then]`
+> Vine swap order, implicit IO threading via the CTX_TREE leading slot), **and**
+> the middle-end S1–S4 structuring producer are **implemented and Watchdog-audited**.
 > The producer (`FunctionStructurer` in `MiddleEndPipeline.cpp`) handles:
 > acyclic if/else diamonds (single-level, nested, else-if chains over bool
 > conditions), phi merges as Branch output wires, both-arms-return early
 > returns, per-arm δ/ε ownership (dead-on-arm live-ins erased with ε inside
 > the arm), asymmetric IO branches (pure sibling promoted to HasIO=true via
-> io_start/io_finish marker nodes), and IO threading through nested Branch
-> nodes. **Clean-rejected (LOOM-MID-079):** loops, multi-way switch (when it
-> survives cleanup), recursion (direct/indirect call cycles), irreducible
-> CFGs, short-circuit &&/|| shapes that survive cleanup as non-diamond CFGs,
-> and IO operations both inside and outside branch arms in one region
-> (emitter IO-context limitation). Switch N+1-arm lowering, Loop nodes, and
-> lazy recursion unfolding are future increments. The algorithm below is the
-> design contract; the implementation note at each phase records what landed.
+> io_start/io_finish marker nodes), IO threading through nested Branch nodes,
+> **mixed IO regions** (IO both inside and outside branch arms in one region),
+> **natural loops** (for/while/do-while, nested, break/continue, loop-carried
+> phi state, narrow i8/i16 and f64 loop-carried values, IO before/inside/after
+> loops) via recursive sub-nets with lazy `ivm:graft` self-calls, **direct and
+> mutual recursion** via lazy unfolding global net references, **multi-way
+> switch** via chained binary branch lowering, **short-circuit &&/|| and
+> ternary ?: laziness**, and **safe select** lowering (pure, non-trapping,
+> terminating operands only). **Clean-rejected (LOOM-MID-079):** irreducible
+> CFGs, switch inside loop bodies, combined break+continue in one loop,
+> returns/io_finish inside loop bodies, multi-exit-target loops, exit-less
+> infinite loops. Float-typed selects and selects over phi/call/div results
+> clean-reject (LOOM-MID-077/024). The algorithm below is the design contract;
+> the implementation note at each phase records what landed.
 
 The LLVM CFG → NetIR → `ivm:branch` lowering proceeds in four phases per function:
 
 **Phase S1 — Region extraction (dominator/post-dominator analysis).** Using LLVM `DominatorTree` and `PostDominatorTree` over the post-cleanup CFG:
 
 - **If/else diamond:** a block `H` with a conditional branch to `T` and `E`, where `T` and `E` post-dominate to a common merge block `M` (the immediate post-dominator of `H`). The region is `{H} → {T-arm, E-arm} → {M}`. Nested diamonds are handled recursively: each arm is itself structured. **Implemented.**
-- **Multi-way switch (future increment):** a block `H` with an `N`-way switch to successors `S_0…S_{N-1}` (including default), all post-dominating to merge `M`. Clean-rejected LOOM-MID-079 when it survives cleanup.
+- **Multi-way switch:** a block `H` with an `N`-way switch to successors `S_0…S_{N-1}` (including default). **Implemented** via chained binary branch lowering: the switch is rewritten into an equivalent if/else-if chain of `N` binary `CondBr` branches (N icmp+branch pairs), reusing S1–S4 diamond structuring unchanged. Switch inside loop bodies clean-rejects (LOOM-MID-079) — known limitation.
 - **Early returns:** a block containing `ret` inside a region arm. The arm's sub-net has the function's return types as its own returns; the merge block is absent for that arm (the arm's continuation is the function exit). **Implemented** for both-arms-return diamonds.
-- **Natural loop (future increment):** a back-edge `L → H` where `H` dominates `L`. Clean-rejected LOOM-MID-079.
+- **Natural loop:** a back-edge `L → H` where `H` dominates `L`. **Implemented** as a recursive sub-net `<parent>.loop<N>`: the loop body becomes a sub-net whose params are loop-carried phi state + loop-invariant live-ins; back edges become recursive `Call` nodes (lazy `ivm:graft` self-calls); exit edges return the live-out slot values. Supports nested loops, break/continue (sequential), narrow i8/i16 and f64 loop-carried values, and IO before/inside/after loops. Combined break+continue in one loop, returns/io_finish inside loop bodies, and multi-exit-target loops clean-reject.
 - **Irreducible CFG rejection:** a cycle where no single header dominates all blocks in the cycle (multiple entry points into the loop body). Clean-reject with LOOM-MID-079; do not attempt to lower. (Curated cleanup normalizes most irreducible shapes before the structurer sees them — layered defense.)
 
 **Phase S2 — Sub-net construction.** Each extracted region becomes a separate `NetFunction` (sub-net) in the module:
@@ -257,9 +264,9 @@ The LLVM CFG → NetIR → `ivm:branch` lowering proceeds in four phases per fun
 **Phase S3 — Branch/Loop node construction in the parent net.**
 
 - **If/else:** a `NetNodeKind::Branch` node in the parent net. Input wires: `[condition, ...live-in wires]`. `SubNets` = `[else_subnet_id, then_subnet_id]` (note the swap matching Vine's `ivm:branch[else,then]` so `index = bool` selects directly). The node's output wires are the live-out values, wired from the merge block's phi nodes. **Implemented.**
-- **Switch (future increment):** a `NetNodeKind::Branch` node with `SubNets` = `[case_0, case_1, ..., default]` (N+1 sub-nets). Clean-rejected LOOM-MID-079.
-- **Loop (future increment):** a `NetNodeKind::Loop` node. Clean-rejected LOOM-MID-079.
-- **Phi lowering:** a phi node at merge block `M` with inputs `(v_T from T-arm, v_E from E-arm)` lowers to: the T-arm sub-net returns `v_T` as an output wire; the E-arm sub-net returns `v_E`; the Branch node in the parent has two output wires (one per arm's return); the phi's consumers use the Branch node's corresponding output wire. Phi arity must match the number of predecessor arms.
+- **Switch:** lowered as a chain of binary `Branch` nodes (see S1). No new NetIR node shapes introduced. **Implemented.**
+- **Loop:** lowered as a recursive sub-net with `Call` nodes for back-edges (lazy `ivm:graft` self-calls). No dedicated `NetNodeKind::Loop` node is emitted; the recursion is expressed through the existing `Call` node kind. **Implemented.**
+- **Phi lowering:** a phi node at merge block `M` with inputs `(v_T from T-arm, v_E from E-arm)` lowers to: the T-arm sub-net returns `v_T` as an output wire; the E-arm sub-net returns `v_E`; the Branch node in the parent has two output wires (one per arm's return); the phi's consumers use the Branch node's corresponding output wire. Phi arity must match the number of predecessor arms. **Implemented.** Loop-carried phis at loop headers become the state threading mechanism for recursive sub-net calls.
 
 **Phase S4 — Per-arm linearity (δ/ε ownership).** Each branch arm sub-net independently satisfies the §5.5 linearity contract:
 
@@ -268,24 +275,24 @@ The LLVM CFG → NetIR → `ivm:branch` lowering proceeds in four phases per fun
 - The parent net's Branch node consumes each live-in wire exactly once (as a Branch input) and produces each live-out wire exactly once (as a Branch output).
 - `IoToken` threading: for IO-bearing functions (`HasIO == true`), the implicit IO context wire is threaded through every branch arm via the emitter's `CurIO` chain (no explicit IoToken wires on Branch nodes — see the IoToken section below). Each arm sub-net of an IO-bearing function carries the IO pair in its interface (matching the parent's `KeepIO`). Pure functions (`HasIO == false`) have no IO wires anywhere.
 
-**Lazy unfolding for recursion (future increment — NOT yet implemented).** Direct and mutual recursion lower via lazy global references: a recursive call site inside a sub-net emits a `NetNodeKind::Call` to the function's own qualified name (or the mutual partner's). The emitter resolves this as an `ivm:graft` to the global net — the same mechanism as non-recursive calls. The IVM's lazy graft semantics ensure the recursive continuation is only unfolded when the call is actually executed (guarded by the branch condition), satisfying §5.8 dead-branch laziness: an infinite recursion in an untaken arm is never evaluated because the arm's continuation net is never grafted. **Current status:** recursion (direct or indirect call cycles) is clean-rejected LOOM-MID-079.
+**Lazy unfolding for recursion (IMPLEMENTED 2026-12-29, Stage B Core 2 Increment 3).** Direct and mutual recursion lower via lazy global references: a recursive call site inside a sub-net emits a `NetNodeKind::Call` to the function's own qualified name (or the mutual partner's). The emitter resolves this as an `ivm:graft` to the global net — the same mechanism as non-recursive calls. The IVM's lazy graft semantics ensure the recursive continuation is only unfolded when the call is actually executed (guarded by the branch condition), satisfying §5.8 dead-branch laziness: an infinite recursion in an untaken arm is never evaluated because the arm's continuation net is never grafted. Natural loops use the same mechanism: the loop body is a recursive sub-net whose back-edges are self-calls. LOOM-MID-043 still rejects recursive/re-entrant `io_start()` paths (verified by the dynamic single-IO-root check upstream in `runSingleIORootCheck`).
 
-**Short-circuit `&&`/`||` and ternary `?:` (partially implemented).** These lower to nested guarded branches, not eager `select`:
+**Short-circuit `&&`/`||` and ternary `?:` (IMPLEMENTED).** These lower to nested guarded branches, not eager `select`:
 
 - `a && b` → `Branch(a, then={b}, else={false})`: the RHS `b` is in the then-arm sub-net, only evaluated when `a` is true.
 - `a || b` → `Branch(a, then={true}, else={b})`: the RHS `b` is in the else-arm sub-net, only evaluated when `a` is false.
 - `c ? a : b` → `Branch(c, then={a}, else={b})`: standard if/else diamond.
 
-**Current status:** shapes that curated cleanup normalizes to simple diamonds are accepted and semantically correct (Watchdog-verified); shapes that survive cleanup as non-diamond CFGs are clean-rejected LOOM-MID-079.
+Shapes that curated cleanup normalizes to simple diamonds are accepted and semantically correct (Watchdog-verified, including trapping/diverging/effectful RHS laziness). Shapes that survive cleanup as non-diamond CFGs are clean-rejected LOOM-MID-079.
 
-**Safe `select` guard (NOT yet implemented — selects still clean-reject LOOM-MID-077).** An LLVM `select` instruction is lowered to an eager net (both operands always evaluated) ONLY when both operands are pure, non-trapping, and terminating — concretely: each operand is a constant, an argument, or the result of a non-trapping pure scalar op (add/sub/mul/and/or/xor/shl/shr, icmp/fcmp, casts). Any operand that is a call, div/rem, load, phi, or another select forces the select to lower as a guarded `Branch` instead. The post-cleanup AllowedIRCheck (§5.2) enforces the same guard before lowering. **Current status:** all `select` instructions clean-reject LOOM-MID-077; the safe-select lowering path is a future increment.
+**Safe `select` guard (IMPLEMENTED 2026-12-29, Stage B Core 2 Increment 3).** An LLVM `select` instruction is lowered to an eager net (both operands always evaluated) ONLY when both operands are pure, non-trapping, and terminating — concretely: each operand is a constant, an argument, or the result of a non-trapping pure scalar op (add/sub/mul/and/or/xor/shl/shr, icmp/fcmp, casts). Integer/bool selects lower as bit-select arithmetic `f ^ ((t ^ f) & (0 − c))`. Any operand that is a call, div/rem, load, phi, or another select forces clean-reject (LOOM-MID-024). Float-typed selects clean-reject (LOOM-MID-077, no bit primitives on f32/f64 cells).
 
 **`IoToken` through branches and loops.** For IO-bearing functions, the implicit IO context wire (the `CurIO` chain in the emitter) is threaded through every region. **IO threading is implicit** — no explicit IoToken wires appear on Branch/Loop nodes in the NetIR (consistent with Call nodes per LOOM-VER-123; LOOM-BE-033 rejects IoToken-typed arm params/returns). The emitter mirrors the IO pair slot in the branch CTX_TREE when the arm sub-nets keep the IO pair (`ArmKeepIO = HasIO || is-entry`), exactly as the Call graft path does:
 
 - Each arm sub-net of an IO-bearing parent has `HasIO == true` and carries the IO pair in its interface.
 - The Branch CTX_TREE's leading slot is `ivm:x(CurIO, NextIO)` when arms keep IO; the selected arm's IO output becomes the parent's new IO context after the branch (`CurIO = NextIO`).
 - Pure entry function as a branch arm: the arm's emitted interface keeps the IO pair slot (entry default), mirrored by an isolated inert pass-through pair in the CTX_TREE (same pattern as the Call path's `CalleeKeepIO` handling).
-- Loop bodies thread the IO context through each iteration (future increment — Loop nodes are not yet supported).
+- Loop bodies thread the IO context through each iteration via the recursive sub-net's interface pair (implemented 2026-12-29; the loop sub-net carries `HasIO == true` and the IO pair flows through each recursive call).
 - Pure helper functions called from inside branches/loops keep zero IO ports (Core 1 `HasIO` marking is unchanged; §6.3 pure-function interface rule applies identically inside sub-nets).
 
 ## 6. Linear net IR

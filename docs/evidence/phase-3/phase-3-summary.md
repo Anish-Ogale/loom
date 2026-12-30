@@ -479,3 +479,53 @@ Base: user commit `6960fad` + uncommitted Core 2 bounded-infra diff. Scope: hand
 2. **Phase 3 manifest tests one arg combination per test** — the checked-in gate doesn't exercise every arm. The Watchdog ran the full 36-run cross-product separately (all pass), but multi-arg manifest support is a follow-up.
 3. **Loops, multi-way switch, recursion, safe-select lowering** remain clean-rejected — future increments.
 4. **`io_guarded_arms.cpp`** pass has no checked-in phase-3 execution oracle (Phase 2 gate verifies pipeline only).
+
+---
+
+## Stage B Core 2 Increment 3 addendum (2026-12-29) — Mixed IO, Loops, Recursion, Switch & Safe-Select
+
+Base: user commit `27fc25c` (Core 2 Inc 2). Scope: close Inc 2 carry-overs (multi-arg manifest, io_guarded_arms promotion, mixed-IO limitation, MID-043 negative test) + implement natural loops, direct/mutual recursion, multi-way switch, safe select, short-circuit laziness, verifier extensions, and comprehensive differential/negative tests. All work UNCOMMITTED pending user review. Raw logs: `artifacts/phase-3/core2-inc3/`.
+
+### Delivered
+
+**Step 1 — Carry-over closeout:**
+1. **Multi-argset manifest schema** (Watchdog Finding 2): `args_cpp`/`args_ivy` replaced by `argsets` array; all 24 existing entries migrated; 11 diamond tests got both-arm argsets. Runner iterates all argsets per test.
+2. **io_guarded_arms promoted** (Watchdog Finding 3): 3 new phase-3 test files (print/ternary/switch variants) with both-condition argsets. Empty output on unselected arm IS the guarded-evaluation oracle.
+3. **Mixed-IO limitation lifted**: IO both inside and outside branch arms in one region now lowers cleanly (e.g. `print('['); if(c) print('1'); else print('0'); print(']')`). Middle-end keeps own io_start/io_finish when IO is both inside+outside arms; emitter uses IOContinuation redirect map for token chain continuity across Branch nodes. 4 new differential tests.
+4. **MID-043 negative test**: `io_start_in_arm_reject.cpp` verified firing (LOOM-MID-079). Promoted pure sibling arms stay pass-through only.
+
+**Step 2 — Control flow:**
+1. **Natural loops** (`for`/`while`/`do-while`, nested, break/continue, sequential): recursive sub-nets `<parent>.loop<N>` with lazy `ivm:graft` self-calls. Loop-carried phi state, narrow i8/i16 accumulators (zext invariant preserved), f64 loop-carried values (vi:f64:fork/drop), IO before/inside/after loops. MID-083 refined (legitimate loops pass, degenerate crash shapes still reject). 9 new differential tests.
+2. **Direct & mutual recursion**: lazy unfolding global net references via `ivm:graft`. fib/fact/GCD/mutual even-odd all byte-exact. Guarded infinite recursion stays lazy. 6 new differential tests.
+3. **Multi-way switch**: chained binary branch lowering (N icmp+branch pairs reusing S1-S4 diamond structuring). Dense/sparse/default-only/IO-arms all byte-exact. Switch inside loop bodies clean-rejects (known limitation). 4 new differential tests.
+4. **Safe select**: integer/bool selects with pure/non-trapping/terminating operands lower eagerly as bit-select arithmetic. Float selects and selects over phi/call/div clean-reject. 2 new tests.
+5. **Short-circuit &&/|| and ternary ?: laziness**: verified with trapping/diverging/effectful RHS. 4 new laziness tests.
+6. **Verifier extensions**: VER-140/141/142 (Call well-formedness), VER-150/151/152 (IoToken conservation, Branch-arm-never-callee, no io_start under self-recursion). 10 new corrupted-IR fixtures (tests 30-39).
+
+**Step 3 — Negative tests**: 5 files wired into automated gate (`scripts/run_phase3_negative.py` + ctest target `phase3-negative`): irreducible cycle → MID-079, io_start in loop → MID-043, degenerate self-loops → MID-083, io_start in arm → MID-079, unsafe select → MID-024.
+
+### Watchdog audit chain
+
+- **Round 1** (`core2-inc3-watchdog.md`): NEEDS WORK — 4 findings, all fail-closed, no silent miscompile. F1: token-phi cycle false rejection (real bug). F2: switch-in-loop comment overclaim. F3: IOContinuation hardening gap (hand-crafted .netir only, out of scope). F4: negative tests not gated.
+- **Fixes**: F1 fixed (order-independent token-flow dataflow replacing defer-until-classified fixpoint); F2 fixed (comment corrected); F4 fixed (negative gate + ctest target); F3 documented as out-of-scope.
+- **Round 2** (`core2-inc3-watchdog-round2.md`): **PASS** — all findings verified fixed by independent re-execution; regression byte-identical across all 55 shared phase-3 tests and 29 phase-2 tests; git hygiene clean.
+
+### Verification (all executed 2026-12-29; logs in `artifacts/phase-3/core2-inc3/`)
+
+| Check | Result |
+|---|---|
+| `scripts/build.sh build-w1` | exit 0, 0 warnings |
+| ctest | **13/13** (12 existing + new phase3-negative) |
+| Phase 2 expectation gate | **29/29 PASS** (zero changes to expectations) |
+| Phase 3 differential corpus | **56/56 PASS, 120/120 argsets** (24 pre-existing + 32 new) |
+| Phase 3 negative gate | **5/5 PASS** (all clean-reject rc=1, correct diagnostic, no artifact) |
+| Watchdog | **PASS** (round 2) |
+
+### Known limitations (honest record)
+
+1. **Switch inside loop bodies** clean-rejects LOOM-MID-079 (loop-ctx walk lacks the non-loop path's merge escape).
+2. **Combined break+continue in one loop** clean-rejects (asymmetric exit bypassing latch merge).
+3. **Returns/io_finish inside loop bodies**, multi-exit-target loops, exit-less infinite loops clean-reject.
+4. **Float-typed selects** clean-reject LOOM-MID-077; selects over phi/call/div results clean-reject LOOM-MID-024.
+5. **IOContinuation hardening gap** (Watchdog F3): hand-mutated .netir with out-of-order token chain can pass verifier+emitter with declared chain disagreeing with emitted runtime chain. Fail-closed for all real-source paths; runtime linearity preserved by construction. Out of scope for this increment.
+6. **IO-callee calls mid-chain in threaded regions** still clean-reject LOOM-BE-021 (pre-existing).

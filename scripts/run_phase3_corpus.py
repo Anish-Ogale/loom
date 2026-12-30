@@ -7,7 +7,12 @@ For each test in tests/ir_lowering/phase3/manifest.json:
      independent verifier) -> .netir.
   3. Resolve the entry function's mangled name from the .netir source
      location (manifest entry_line).
-  4. Run build-w1/loom-ivy-emitter -> .iv (twice; byte-identical required).
+  4. For EACH argset in the manifest's "argsets" array (Stage B Core 2
+     Inc 3 multi-argument-set schema: "argsets" is a non-empty array of
+     {"args_cpp": [...], "args_ivy": [...]} objects, replacing the old
+     single "args_cpp"/"args_ivy" pair): run build-w1/loom-ivy-emitter
+     -> .iv (twice; byte-identical required) with that argset's
+     args_ivy as --entry-args.
   4b. Structural .iv assertions (Stage B CORE-1; Watchdog round 1 fixes):
       pure non-entry functions' interface chains contain no IO pair slot;
       IO-bearing functions and the entry keep exactly one; every graft's
@@ -20,8 +25,12 @@ For each test in tests/ir_lowering/phase3/manifest.json:
      the .iv (twice; identical stdout required); assert exit 0 and balanced
      Allocated/Freed memory from the IVM stats.
   6. Build a native reference (clang++ -O3) from a generated main that
-     #includes the test file and calls phase3_entry with the manifest's
+     #includes the test file and calls phase3_entry with the argset's
      args_cpp; run it; compare stdout byte-for-byte with the IVM output.
+
+Steps 4-6 run once PER ARGSET; all argsets must pass for the test to
+pass (a test with N argsets runs the emit -> IVM -> native -> differential
+pipeline N times, once per argument set).
 
 Usage:
     python3 scripts/run_phase3_corpus.py <out-dir> [test.cpp ...]
@@ -416,6 +425,8 @@ def main() -> int:
 
     results = []
     n_pass = 0
+    n_argsets_pass = 0
+    n_argsets_total = 0
     for name, spec in sorted(manifest.items()):
         if only and name not in only:
             continue
@@ -429,6 +440,26 @@ def main() -> int:
             if not good:
                 ok = False
             return good
+
+        # Manifest schema (Stage B Core 2 Inc 3): each test carries
+        # "argsets" — a non-empty array of {"args_cpp", "args_ivy"}
+        # objects with equal-length arrays. Fail-closed: a missing or
+        # malformed argsets array is a test failure, never a silent skip.
+        argsets = spec.get("argsets")
+        if (not isinstance(argsets, list) or not argsets
+                or any(not isinstance(a, dict)
+                       or not isinstance(a.get("args_cpp"), list)
+                       or not isinstance(a.get("args_ivy"), list)
+                       or len(a["args_cpp"]) != len(a["args_ivy"])
+                       for a in argsets)):
+            step("manifest", False,
+                 "entry must have a non-empty 'argsets' array of "
+                 "{'args_cpp': [...], 'args_ivy': [...]} objects with "
+                 "equal-length arrays")
+            results.append(log)
+            print(f"FAIL {name} (manifest schema: missing/malformed "
+                  f"'argsets')")
+            continue
 
         # 1. IR emission (Phase 1 frontend gate).
         emit_dir = out_dir / "emit"
@@ -464,92 +495,106 @@ def main() -> int:
             print(f"FAIL {name} (entry not found)")
             continue
 
-        # 4. Emit Ivy (twice; determinism).
-        iv1 = out_dir / (src.stem + ".run1.iv")
-        iv2 = out_dir / (src.stem + ".run2.iv")
-        args = ",".join(spec["args_ivy"])
-        r1 = run([str(EMITTER), str(netir), "-o", str(iv1),
-                  "--entry", mangled, "--entry-args", args])
-        r2 = run([str(EMITTER), str(netir), "-o", str(iv2),
-                  "--entry", mangled, "--entry-args", args])
-        if not step("emit", r1.returncode == 0 and r2.returncode == 0,
-                    (r1.stderr + r2.stderr).strip()[:300]):
-            results.append(log)
-            print(f"FAIL {name} (emitter): {r1.stderr.strip()[:200]}")
-            continue
-        if not step("determinism", iv1.read_bytes() == iv2.read_bytes()):
-            results.append(log)
-            print(f"FAIL {name} (non-deterministic .iv)")
-            continue
+        # 4-6. Per argset: Ivy emit (twice; determinism) -> structural
+        # assertions -> pinned IVM (twice) + memory balance -> native
+        # reference -> differential compare. ALL argsets must pass for
+        # the test to pass; a failing argset fails the test but the
+        # remaining argsets still run (full diagnostics).
+        for ai, argset in enumerate(argsets):
+            tag = f"#{ai}"
 
-        # 4b. Structural .iv assertions (Stage B CORE-1).
-        structural_failures = check_structural_iv(
-            netir_text, iv1.read_text(), mangled)
-        if not step("structural", not structural_failures,
-                    "; ".join(structural_failures)[:300]):
-            results.append(log)
-            print(f"FAIL {name} (structural): "
-                  f"{structural_failures[0][:200]}")
-            continue
+            # 4. Emit Ivy (twice; determinism).
+            iv1 = out_dir / f"{src.stem}.a{ai}.run1.iv"
+            iv2 = out_dir / f"{src.stem}.a{ai}.run2.iv"
+            args = ",".join(argset["args_ivy"])
+            r1 = run([str(EMITTER), str(netir), "-o", str(iv1),
+                      "--entry", mangled, "--entry-args", args])
+            r2 = run([str(EMITTER), str(netir), "-o", str(iv2),
+                      "--entry", mangled, "--entry-args", args])
+            if not step(f"emit{tag}",
+                        r1.returncode == 0 and r2.returncode == 0,
+                        (r1.stderr + r2.stderr).strip()[:300]):
+                print(f"FAIL {name}{tag} (emitter): "
+                      f"{r1.stderr.strip()[:200]}")
+                continue
+            if not step(f"determinism{tag}",
+                        iv1.read_bytes() == iv2.read_bytes()):
+                print(f"FAIL {name}{tag} (non-deterministic .iv)")
+                continue
 
-        # 5. Pinned IVM execution (twice) + memory balance.
-        rc1, out1, err1, bal1 = ivm_run(iv1)
-        rc2, out2, err2, bal2 = ivm_run(iv2)
-        if not step("ivm_exit", rc1 == 0 and rc2 == 0,
-                    f"rc={rc1},{rc2} err={err1.strip()[-200:]}"):
-            results.append(log)
-            print(f"FAIL {name} (ivm exit {rc1})")
-            continue
-        if not step("ivm_determinism", out1 == out2):
-            results.append(log)
-            print(f"FAIL {name} (ivm non-deterministic stdout)")
-            continue
-        if not step("memory_balance", bal1 and bal2):
-            results.append(log)
-            print(f"FAIL {name} (unbalanced memory)")
-            continue
+            # 4b. Structural .iv assertions (Stage B CORE-1).
+            structural_failures = check_structural_iv(
+                netir_text, iv1.read_text(), mangled)
+            if not step(f"structural{tag}", not structural_failures,
+                        "; ".join(structural_failures)[:300]):
+                print(f"FAIL {name}{tag} (structural): "
+                      f"{structural_failures[0][:200]}")
+                continue
 
-        # 6. Native reference.
-        main_cpp = out_dir / (src.stem + "_native_main.cpp")
-        main_cpp.write_text(
-            f'#include "{src}"\n'
-            f"int main() {{ phase3_entry({', '.join(spec['args_cpp'])}); "
-            f"return 0; }}\n")
-        native_bin = out_dir / (src.stem + "_native")
-        rn = run(["clang++", "-std=c++20", "-O3", "-fno-exceptions",
-                  "-fno-rtti", "-ffp-contract=off",
-                  f"-I{ROOT / 'include'}",
-                  str(main_cpp), "-o", str(native_bin)])
-        if not step("native_build", rn.returncode == 0,
-                    rn.stderr.strip()[:300]):
-            results.append(log)
-            print(f"FAIL {name} (native build)")
-            continue
-        rnat = run([str(native_bin)], text=False)
-        if not step("native_exit", rnat.returncode == 0,
-                    f"rc={rnat.returncode}"):
-            results.append(log)
-            print(f"FAIL {name} (native exit {rnat.returncode})")
-            continue
-        if not step("differential", rnat.stdout == out1,
-                    f"native={rnat.stdout!r} ivm={out1!r}"):
-            results.append(log)
-            print(f"FAIL {name} (DIFFERENTIAL: native={rnat.stdout!r} "
-                  f"ivm={out1!r})")
-            continue
+            # 5. Pinned IVM execution (twice) + memory balance.
+            rc1, out1, err1, bal1 = ivm_run(iv1)
+            rc2, out2, err2, bal2 = ivm_run(iv2)
+            if not step(f"ivm_exit{tag}", rc1 == 0 and rc2 == 0,
+                        f"rc={rc1},{rc2} err={err1.strip()[-200:]}"):
+                print(f"FAIL {name}{tag} (ivm exit {rc1})")
+                continue
+            if not step(f"ivm_determinism{tag}", out1 == out2):
+                print(f"FAIL {name}{tag} (ivm non-deterministic stdout)")
+                continue
+            if not step(f"memory_balance{tag}", bal1 and bal2):
+                print(f"FAIL {name}{tag} (unbalanced memory)")
+                continue
 
-        log["stdout"] = out1.decode("utf-8", "replace")
-        log["ok"] = True
+            # 6. Native reference.
+            main_cpp = out_dir / f"{src.stem}_a{ai}_native_main.cpp"
+            main_cpp.write_text(
+                f'#include "{src}"\n'
+                f"int main() {{ phase3_entry("
+                f"{', '.join(argset['args_cpp'])}); return 0; }}\n")
+            native_bin = out_dir / f"{src.stem}_a{ai}_native"
+            rn = run(["clang++", "-std=c++20", "-O3", "-fno-exceptions",
+                      "-fno-rtti", "-ffp-contract=off",
+                      f"-I{ROOT / 'include'}",
+                      str(main_cpp), "-o", str(native_bin)])
+            if not step(f"native_build{tag}", rn.returncode == 0,
+                        rn.stderr.strip()[:300]):
+                print(f"FAIL {name}{tag} (native build)")
+                continue
+            rnat = run([str(native_bin)], text=False)
+            if not step(f"native_exit{tag}", rnat.returncode == 0,
+                        f"rc={rnat.returncode}"):
+                print(f"FAIL {name}{tag} (native exit {rnat.returncode})")
+                continue
+            if not step(f"differential{tag}", rnat.stdout == out1,
+                        f"native={rnat.stdout!r} ivm={out1!r}"):
+                print(f"FAIL {name}{tag} (DIFFERENTIAL: "
+                      f"native={rnat.stdout!r} ivm={out1!r})")
+                continue
+
+            n_argsets_pass += 1
+            log.setdefault("argset_stdout", []).append(
+                out1.decode("utf-8", "replace"))
+            print(f"OK   {name}{tag} (stdout={out1!r}, balanced, "
+                  f"deterministic)")
+
+        n_argsets_total += len(argsets)
         results.append(log)
-        n_pass += 1
-        print(f"OK   {name} (stdout={out1!r}, balanced, deterministic)")
+        if ok:
+            log["ok"] = True
+            n_pass += 1
+        else:
+            print(f"FAIL {name} (one or more argsets failed; see steps)")
 
     total = len([r for r in results])
     print()
     print(f"Phase 3 differential corpus: {n_pass} PASS / {total - n_pass} FAIL "
-          f"/ {total} total")
+          f"/ {total} total "
+          f"({n_argsets_pass}/{n_argsets_total} argsets passed)")
     (out_dir / "results.json").write_text(json.dumps(
-        {"passed": n_pass, "total": total, "results": results}, indent=2))
+        {"passed": n_pass, "total": total,
+         "argsets_passed": n_argsets_pass,
+         "argsets_total": n_argsets_total,
+         "results": results}, indent=2))
     return 0 if n_pass == total and total > 0 else 1
 
 

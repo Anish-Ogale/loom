@@ -848,6 +848,308 @@ end
     CHECK(FoundParse);
   }
 
+  // --- Test 30 (Stage B Core 2 Inc 3 Step 2.1): valid recursive loop
+  // sub-net call passes all checks (multi-result Call, self-recursion) ---
+  {
+    std::string Text = R"(loom-net-ir v1
+function "main" "t.cpp:1:1" effect "pure" hasio false
+  params u32
+  returns u32
+  node 0 @inet.arg : u32 in [] out [0] loc "t.cpp:1:1"
+  node 1 @inet.call : u32 callee "main.loop0" in [0] out [1,2] loc "t.cpp:2:3"
+  node 2 @inet.ret : bool in [1] out [] loc "t.cpp:3:3"
+  node 3 @inet.erase : u32 in [2] out [] loc "t.cpp:2:3"
+  wire 0 : u32 from 0:0 to 1:0
+  wire 1 : u32 from 1:0 to 2:0
+  wire 2 : u32 from 1:1 to 3:0
+end
+function "main.loop0" "t.cpp:1:1" effect "unknown" hasio false
+  params u32
+  returns u32 u32
+  node 0 @inet.arg : u32 in [] out [0] loc "t.cpp:1:1"
+  node 1 @inet.call : u32 callee "main.loop0" in [0] out [1,2] loc "t.cpp:2:3"
+  node 2 @inet.ret : bool in [1,2] out [] loc "t.cpp:3:3"
+  wire 0 : u32 from 0:0 to 1:0
+  wire 1 : u32 from 1:0 to 2:0
+  wire 2 : u32 from 1:1 to 2:1
+end
+)";
+    VerifierResult R = verifyNetIRText(Text);
+    if (!R.Valid) {
+      std::cerr << "FAIL: valid recursive loop module rejected:\n";
+      for (const auto &D : R.Diags)
+        std::cerr << "  " << D.str() << "\n";
+      return 1;
+    }
+  }
+
+  // --- Test 31 (Step 2.1): call to unknown callee -> LOOM-VER-140 ---
+  {
+    std::string Text = R"(loom-net-ir v1
+function "main" "t.cpp:1:1" effect "pure" hasio false
+  params u32
+  returns u32
+  node 0 @inet.arg : u32 in [] out [0] loc "t.cpp:1:1"
+  node 1 @inet.call : u32 callee "nonexistent" in [0] out [1] loc "t.cpp:2:3"
+  node 2 @inet.ret : bool in [1] out [] loc "t.cpp:3:3"
+  wire 0 : u32 from 0:0 to 1:0
+  wire 1 : u32 from 1:0 to 2:0
+end
+)";
+    VerifierResult R = verifyNetIRText(Text);
+    CHECK(!R.Valid);
+    bool Found = false;
+    for (const auto &D : R.Diags)
+      if (D.Code == "LOOM-VER-140")
+        Found = true;
+    CHECK(Found);
+  }
+
+  // --- Test 32 (Step 2.1): loop sub-net arity mismatch (mismatched loop
+  // phi arity: call args != callee params) -> LOOM-VER-141 ---
+  {
+    std::string Text = R"(loom-net-ir v1
+function "main" "t.cpp:1:1" effect "pure" hasio false
+  params u32
+  returns u32
+  node 0 @inet.arg : u32 in [] out [0] loc "t.cpp:1:1"
+  node 1 @inet.call : u32 callee "main.loop0" in [0] out [1] loc "t.cpp:2:3"
+  node 2 @inet.ret : bool in [1] out [] loc "t.cpp:3:3"
+  wire 0 : u32 from 0:0 to 1:0
+  wire 1 : u32 from 1:0 to 2:0
+end
+function "main.loop0" "t.cpp:1:1" effect "unknown" hasio false
+  params u32 u32
+  returns u32
+  node 0 @inet.arg : u32 in [] out [0] loc "t.cpp:1:1"
+  node 1 @inet.arg : u32 in [] out [1] loc "t.cpp:1:1"
+  node 2 @inet.ret : bool in [0] out [] loc "t.cpp:3:3"
+  node 3 @inet.erase : u32 in [1] out [] loc "t.cpp:2:3"
+  wire 0 : u32 from 0:0 to 2:0
+  wire 1 : u32 from 1:0 to 3:0
+end
+)";
+    VerifierResult R = verifyNetIRText(Text);
+    CHECK(!R.Valid);
+    bool Found = false;
+    for (const auto &D : R.Diags)
+      if (D.Code == "LOOM-VER-141")
+        Found = true;
+    CHECK(Found);
+  }
+
+  // --- Test 33 (Step 2.1): loop-carried phi type inconsistency (arg wire
+  // width != callee param width) -> LOOM-VER-142 ---
+  {
+    std::string Text = R"(loom-net-ir v1
+function "main" "t.cpp:1:1" effect "pure" hasio false
+  params u32
+  returns u32
+  node 0 @inet.arg : u32 in [] out [0] loc "t.cpp:1:1"
+  node 1 @inet.call : u32 callee "main.loop0" in [0] out [1] loc "t.cpp:2:3"
+  node 2 @inet.ret : bool in [1] out [] loc "t.cpp:3:3"
+  wire 0 : u32 from 0:0 to 1:0
+  wire 1 : u32 from 1:0 to 2:0
+end
+function "main.loop0" "t.cpp:1:1" effect "unknown" hasio false
+  params u8
+  returns u32
+  node 0 @inet.arg : u8 in [] out [0] loc "t.cpp:1:1"
+  node 1 @inet.ret : bool in [0] out [] loc "t.cpp:3:3"
+  wire 0 : u8 from 0:0 to 1:0
+end
+)";
+    VerifierResult R = verifyNetIRText(Text);
+    CHECK(!R.Valid);
+    bool Found = false;
+    for (const auto &D : R.Diags)
+      if (D.Code == "LOOM-VER-142")
+        Found = true;
+    CHECK(Found);
+  }
+
+  // --- Test 34 (Step 2.1): leaked wire on a back edge — wire annotated as
+  // consumed by the recursive Call but the Call does not list it (and the
+  // producer's output is left dangling) -> LOOM-VER-074/075 ---
+  {
+    std::string Text = R"(loom-net-ir v1
+function "main.loop0" "t.cpp:1:1" effect "unknown" hasio false
+  params u32
+  returns u32
+  node 0 @inet.arg : u32 in [] out [0] loc "t.cpp:1:1"
+  node 1 @inet.call : u32 callee "main.loop0" in [0] out [1] loc "t.cpp:2:3"
+  node 2 @inet.ret : bool in [1] out [] loc "t.cpp:3:3"
+  node 3 @inet.op : u32 op vi:n32:add in [0,4] out [4] loc "t.cpp:2:3"
+  wire 0 : u32 from 0:0 to 1:0
+  wire 1 : u32 from 1:0 to 2:0
+  wire 4 : u32 from 3:0 to 1:1
+end
+)";
+    VerifierResult R = verifyNetIRText(Text);
+    CHECK(!R.Valid);
+    bool Found = false;
+    for (const auto &D : R.Diags)
+      if (D.Code == "LOOM-VER-074" || D.Code == "LOOM-VER-071" ||
+          D.Code == "LOOM-VER-075" || D.Code == "LOOM-VER-010")
+        Found = true;
+    CHECK(Found);
+  }
+
+  // --- Test 35 (Step 2.1): irreducible CFG analog at net level — Branch
+  // arm sub-net that does not resolve plus a Call whose callee is the
+  // Branch arm (corrupted control-flow net) -> LOOM-VER-130/140 ---
+  {
+    std::string Text = R"(loom-net-ir v1
+function "main" "t.cpp:1:1" effect "pure" hasio false
+  params bool
+  returns u32
+  node 0 @inet.arg : bool in [] out [0] loc "t.cpp:1:1"
+  node 1 @inet.const : u32 value 7 in [] out [1] loc "t.cpp:2:3"
+  node 2 @inet.branch : u32 in [0,1] out [2] subnets ["main.region0","main.regionMISSING"] loc "t.cpp:2:3"
+  node 3 @inet.ret : bool in [2] out [] loc "t.cpp:3:3"
+  wire 0 : bool from 0:0 to 2:0
+  wire 1 : u32 from 1:0 to 2:1
+  wire 2 : u32 from 2:0 to 3:0
+end
+function "main.region0" "t.cpp:1:1" effect "unknown" hasio false
+  params u32
+  returns u32
+  node 0 @inet.arg : u32 in [] out [0] loc "t.cpp:1:1"
+  node 1 @inet.ret : bool in [0] out [] loc "t.cpp:3:3"
+  wire 0 : u32 from 0:0 to 1:0
+end
+)";
+    VerifierResult R = verifyNetIRText(Text);
+    CHECK(!R.Valid);
+    bool Found = false;
+    for (const auto &D : R.Diags)
+      if (D.Code == "LOOM-VER-130")
+        Found = true;
+    CHECK(Found);
+  }
+
+  // --- Test 36 (Step 2.5): IoToken wire consumed by an arithmetic port
+  // (token conservation: tokens flow only between IO-interface ports)
+  // -> LOOM-VER-150 ---
+  {
+    std::string Text = R"(loom-net-ir v1
+function "f" "t.cpp:1:1" effect "effectful" hasio true
+  params
+  returns u32
+  node 0 @inet.io_start : IoToken in [] out [0] loc "t.cpp:2:3"
+  node 1 @inet.const : u32 value 1 in [] out [1] loc "t.cpp:2:3"
+  node 2 @inet.op : u32 op vi:n32:add in [0,1] out [2] loc "t.cpp:2:3"
+  node 3 @inet.io_finish : IoToken in [] out [] loc "t.cpp:3:3"
+  node 4 @inet.ret : bool in [2] out [] loc "t.cpp:4:3"
+  wire 0 : IoToken from 0:0 to 2:0
+  wire 1 : u32 from 1:0 to 2:1
+  wire 2 : u32 from 2:0 to 4:0
+end
+)";
+    VerifierResult R = verifyNetIRText(Text);
+    CHECK(!R.Valid);
+    bool Found = false;
+    for (const auto &D : R.Diags)
+      if (D.Code == "LOOM-VER-150")
+        Found = true;
+    CHECK(Found);
+  }
+
+  // --- Test 37 (Step 2.5): IoToken wire produced by a non-IO node (const
+  // materializing a token) -> LOOM-VER-150 ---
+  {
+    std::string Text = R"(loom-net-ir v1
+function "f" "t.cpp:1:1" effect "effectful" hasio true
+  params
+  returns
+  node 0 @inet.const : IoToken value 0 in [] out [0] loc "t.cpp:2:3"
+  node 1 @inet.io_finish : IoToken in [0] out [] loc "t.cpp:3:3"
+  wire 0 : IoToken from 0:0 to 1:0
+end
+)";
+    VerifierResult R = verifyNetIRText(Text);
+    CHECK(!R.Valid);
+    bool Found = false;
+    for (const auto &D : R.Diags)
+      if (D.Code == "LOOM-VER-150")
+        Found = true;
+    CHECK(Found);
+  }
+
+  // --- Test 38 (Step 2.5): guard bypass — Call targeting a Branch arm
+  // sub-net (arm sub-nets are entered only through their guarding
+  // Branch) -> LOOM-VER-151. The fixture is otherwise well-formed:
+  // branch arity/shape/types all check out, so VER-151 is the operative
+  // rejection.
+  {
+    std::string Text = R"(loom-net-ir v1
+function "main" "t.cpp:1:1" effect "pure" hasio false
+  params bool
+  returns u32
+  node 0 @inet.arg : bool in [] out [0] loc "t.cpp:1:1"
+  node 1 @inet.const : u32 value 7 in [] out [1] loc "t.cpp:2:3"
+  node 2 @inet.const : u32 value 8 in [] out [2] loc "t.cpp:2:3"
+  node 3 @inet.branch : u32 in [0,1] out [3] subnets ["main.region0","main.region1"] loc "t.cpp:2:3"
+  node 4 @inet.call : u32 callee "main.region0" in [2] out [4] loc "t.cpp:3:3"
+  node 5 @inet.erase : u32 in [4] out [] loc "t.cpp:3:3"
+  node 6 @inet.ret : bool in [3] out [] loc "t.cpp:4:3"
+  wire 0 : bool from 0:0 to 3:0
+  wire 1 : u32 from 1:0 to 3:1
+  wire 2 : u32 from 2:0 to 4:0
+  wire 3 : u32 from 3:0 to 6:0
+  wire 4 : u32 from 4:0 to 5:0
+end
+function "main.region0" "t.cpp:1:1" effect "unknown" hasio false
+  params u32
+  returns u32
+  node 0 @inet.arg : u32 in [] out [0] loc "t.cpp:1:1"
+  node 1 @inet.ret : bool in [0] out [] loc "t.cpp:3:3"
+  wire 0 : u32 from 0:0 to 1:0
+end
+function "main.region1" "t.cpp:1:1" effect "unknown" hasio false
+  params u32
+  returns u32
+  node 0 @inet.arg : u32 in [] out [0] loc "t.cpp:1:1"
+  node 1 @inet.ret : bool in [0] out [] loc "t.cpp:3:3"
+  wire 0 : u32 from 0:0 to 1:0
+end
+)";
+    VerifierResult R = verifyNetIRText(Text);
+    CHECK(!R.Valid);
+    bool Found = false;
+    for (const auto &D : R.Diags)
+      if (D.Code == "LOOM-VER-151")
+        Found = true;
+    CHECK(Found);
+  }
+
+  // --- Test 39 (Step 2.5): IO re-rooting under direct self-recursion —
+  // function contains both a self-call and an io_start node (single
+  // dynamic IO root violated on re-entry) -> LOOM-VER-152 ---
+  {
+    std::string Text = R"(loom-net-ir v1
+function "f" "t.cpp:1:1" effect "effectful" hasio true
+  params u32
+  returns u32
+  node 0 @inet.arg : u32 in [] out [0] loc "t.cpp:1:1"
+  node 1 @inet.io_start : IoToken in [] out [1] loc "t.cpp:2:3"
+  node 2 @inet.io_finish : IoToken in [1] out [] loc "t.cpp:2:3"
+  node 3 @inet.call : u32 callee "f" in [0] out [2] loc "t.cpp:3:3"
+  node 4 @inet.ret : bool in [2] out [] loc "t.cpp:4:3"
+  wire 0 : u32 from 0:0 to 3:0
+  wire 1 : IoToken from 1:0 to 2:0
+  wire 2 : u32 from 3:0 to 4:0
+end
+)";
+    VerifierResult R = verifyNetIRText(Text);
+    CHECK(!R.Valid);
+    bool Found = false;
+    for (const auto &D : R.Diags)
+      if (D.Code == "LOOM-VER-152")
+        Found = true;
+    CHECK(Found);
+  }
+
   std::cout << "netir_verifier_test: ALL PASS\n";
   return 0;
 }

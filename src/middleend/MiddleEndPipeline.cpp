@@ -24,6 +24,7 @@
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Function.h"
+#include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/LLVMContext.h"
@@ -41,6 +42,7 @@
 #include <map>
 #include <set>
 #include <sstream>
+#include <algorithm>
 
 using namespace llvm;
 
@@ -201,11 +203,24 @@ namespace {
 /// block branches to itself crashes upstream LLVM 23.1.5 SimplifyCFG
 /// (removeUnreachableBlocks) inside the curated cleanup, before any Loom
 /// check runs — a SIGSEGV with no Loom diagnostic, violating spec §8.2
-/// ("invalid input MUST NOT crash the compiler"). clang-emitted source was
-/// not observed to produce this shape, but the driver accepts arbitrary .ll
-/// input, so scan for self-referential blocks BEFORE cleanup and clean-reject.
-/// Any such block is a loop v1 cannot lower anyway (control-flow lowering is
-/// a recorded Phase 2B blocker), so the rejection is conservative-sound.
+/// ("invalid input MUST NOT crash the compiler").
+///
+/// Stage B Core 2 Inc 3 (Step 2.1, natural loops) refinement: the five
+/// recorded crash shapes (artifacts/orchestration/reviews/round2-f11/) are
+/// all SINGLE-BB functions whose ENTRY block branches to itself (unconditional
+/// or duplicate-successor conditional, with or without a preceding add).
+/// Legitimate clang-emitted loops are NOT affected: a real loop header is
+/// never the entry block (its phis require an outside predecessor), and a
+/// conditional self-loop with a distinct exit successor (the single-block
+/// do-while shape) passes the curated cleanup unharmed (verified
+/// empirically against the pinned LLVM 23.1.5 pipeline). This check
+/// therefore still clean-rejects:
+///   (a) any self-referential ENTRY block (the demonstrated crash class),
+///   (b) unconditional self-branches and duplicate-successor conditional
+///       self-branches anywhere (degenerate; no exit edge, no legitimate
+///       lowering),
+/// and lets structured conditional self-loops with a real exit through to
+/// the FunctionStructurer, which lowers them as recursive sub-nets.
 /// Note: this is a targeted mitigation for the demonstrated crash class;
 /// other degenerate-but-valid shapes crashing upstream passes are unknown.
 void runDegenerateCFGCheck(Module &M, MiddleEndResult &Result) {
@@ -216,25 +231,34 @@ void runDegenerateCFGCheck(Module &M, MiddleEndResult &Result) {
       const Instruction *Term = BB.getTerminator();
       if (!Term)
         continue;
-      for (const BasicBlock *Succ : successors(Term)) {
-        if (Succ == &BB) {
-          MiddleEndDiagnostic D;
-          D.Code = "LOOM-MID-083";
-          D.Message = "degenerate CFG: basic block branches to itself in "
-                      "function '" +
-                      F.getName().str() +
-                      "'; curated cleanup cannot process self-referential "
-                      "blocks (upstream LLVM 23.1.5 SimplifyCFG crash) and "
-                      "v1 control-flow lowering is not implemented — "
-                      "clean-reject (spec §8.2)";
-          if (const DISubprogram *SP = F.getSubprogram()) {
-            D.Loc.File = SP->getFilename().str();
-            D.Loc.Line = SP->getLine();
-          }
-          Result.Diags.push_back(std::move(D));
-          return;
-        }
+      bool SelfRef = false;
+      for (const BasicBlock *Succ : successors(Term))
+        if (Succ == &BB)
+          SelfRef = true;
+      if (!SelfRef)
+        continue;
+      const bool IsEntry = (&BB == &F.getEntryBlock());
+      const bool UncondSelf = isa<UncondBrInst>(Term);
+      bool DupSucc = false;
+      if (const auto *BI = dyn_cast<CondBrInst>(Term))
+        DupSucc = (BI->getSuccessor(0) == BI->getSuccessor(1));
+      if (!IsEntry && !UncondSelf && !DupSucc)
+        continue; // legitimate single-block loop (e.g. do-while): lower it
+      MiddleEndDiagnostic D;
+      D.Code = "LOOM-MID-083";
+      D.Message = "degenerate CFG: basic block branches to itself in " +
+                  std::string(IsEntry ? "the entry block of " : "") +
+                  "function '" + F.getName().str() +
+                  "'; curated cleanup cannot process self-referential entry "
+                  "blocks (upstream LLVM 23.1.5 SimplifyCFG crash) and "
+                  "exit-less self-loops have no structured lowering — "
+                  "clean-reject (spec §8.2)";
+      if (const DISubprogram *SP = F.getSubprogram()) {
+        D.Loc.File = SP->getFilename().str();
+        D.Loc.Line = SP->getLine();
       }
+      Result.Diags.push_back(std::move(D));
+      return;
     }
   }
 }
@@ -379,6 +403,49 @@ bool llvmTypeToNetType(Type *Ty, NetType &Out, MiddleEndDiagnostic &Diag) {
   return false;
 }
 
+/// Safe-select operand predicate (AIR-SELECT-001/002/003; Stage B Core 2
+/// Inc 3 Step 2.4). A select may lower EAGERLY (as bit-select arithmetic
+/// over n32 cells) only when both value operands are pure, non-trapping,
+/// and guaranteed-terminating. Concretely: each operand is a constant, an
+/// argument, or the result of a non-trapping pure scalar op (add/sub/mul/
+/// and/or/xor/shl/shr, icmp/fcmp, casts). Calls, div/rem, loads, phis, and
+/// nested selects are NOT safe: they may trap, diverge, or bear effects,
+/// and eager evaluation would change program semantics (kickoff
+/// invariant 4). Unsafe selects are clean-rejected upstream
+/// (LOOM-MID-024) and never reach net lowering.
+bool isSafeSelectOperand(Value *V) {
+  if (isa<Constant>(V) || isa<Argument>(V))
+    return true;
+  if (Instruction *VI = dyn_cast<Instruction>(V)) {
+    // Comparisons and casts are pure and non-trapping.
+    if (isa<ICmpInst>(VI) || isa<FCmpInst>(VI) || isa<CastInst>(VI))
+      return true;
+    // BinaryOperators: only non-trapping opcodes are safe. div/rem
+    // (SDiv/UDiv/SRem/URem/FDiv/FRem) can trap (divide-by-zero) and
+    // must NOT appear in eager select operands (AIR-SELECT-002,
+    // kickoff invariant 4). Bitwise and shift ops are total on the
+    // pinned IVM (vi:n32:and/or/xor, wrapping shl/shr), so they are
+    // safe eager operands.
+    if (auto *BO = dyn_cast<BinaryOperator>(VI)) {
+      switch (BO->getOpcode()) {
+      case Instruction::Add: case Instruction::FAdd:
+      case Instruction::Sub: case Instruction::FSub:
+      case Instruction::Mul: case Instruction::FMul:
+      case Instruction::And: case Instruction::Or:
+      case Instruction::Xor:
+      case Instruction::Shl: case Instruction::LShr:
+      case Instruction::AShr:
+        return true;
+      default:
+        return false; // div/rem: reject
+      }
+    }
+    // Calls, loads, PHI, select, everything else: NOT safe.
+    return false;
+  }
+  return false;
+}
+
 /// Checks whether an instruction is an approved operation under the
 /// post-cleanup contract.
 bool checkInstruction(Instruction &I, MiddleEndResult &Result) {
@@ -444,36 +511,11 @@ bool checkInstruction(Instruction &I, MiddleEndResult &Result) {
   // Check select safety (AIR-SELECT-001/002/003).
   if (SelectInst *SI = dyn_cast<SelectInst>(&I)) {
     // A select is only allowed when both operands are pure, non-trapping,
-    // and guaranteed-terminating. We conservatively check: operands must be
-    // constants, arguments, or results of approved pure scalar ops.
-    auto IsSafeOperand = [](Value *V) -> bool {
-      if (isa<Constant>(V) || isa<Argument>(V))
-        return true;
-      if (Instruction *VI = dyn_cast<Instruction>(V)) {
-        // Comparisons and casts are pure and non-trapping.
-        if (isa<ICmpInst>(VI) || isa<FCmpInst>(VI) || isa<CastInst>(VI))
-          return true;
-        // BinaryOperators: only non-trapping opcodes are safe. div/rem
-        // (SDiv/UDiv/SRem/URem/FDiv/FRem) can trap (divide-by-zero) and
-        // must NOT appear in eager select operands (AIR-SELECT-002,
-        // kickoff invariant 4).
-        if (auto *BO = dyn_cast<BinaryOperator>(VI)) {
-          switch (BO->getOpcode()) {
-          case Instruction::Add: case Instruction::FAdd:
-          case Instruction::Sub: case Instruction::FSub:
-          case Instruction::Mul: case Instruction::FMul:
-            return true;
-          default:
-            return false; // div/rem/shifts/bitwise: reject
-          }
-        }
-        // Calls, loads, PHI, select, everything else: NOT safe.
-        return false;
-      }
-      return false;
-    };
-    if (!IsSafeOperand(SI->getTrueValue()) ||
-        !IsSafeOperand(SI->getFalseValue())) {
+    // and guaranteed-terminating (isSafeSelectOperand). Safe selects
+    // lower eagerly as bit-select arithmetic (Stage B Core 2 Inc 3 Step
+    // 2.4); unsafe ones clean-reject here and never reach lowering.
+    if (!isSafeSelectOperand(SI->getTrueValue()) ||
+        !isSafeSelectOperand(SI->getFalseValue())) {
       Diag.Code = "LOOM-MID-024";
       Diag.Message = "unsafe select: operand may be trapping, diverging, or "
                      "effect-bearing (AIR-SELECT-002; kickoff invariant 4)";
@@ -1326,9 +1368,9 @@ struct NetFuncBuilder {
         Err.Code = "LOOM-MID-079";
         Err.Message = std::string("unsupported control-flow terminator '") +
                       I.getOpcodeName() +
-                      "' in multi-basic-block function: S1-S4 structuring "
-                      "supports acyclic if/else diamonds only (loops, "
-                      "switch, irreducible CFGs clean-rejected)";
+                      "' in multi-basic-block function: structuring "
+                      "supports if/else diamonds and natural loops only "
+                      "(switch, irreducible CFGs clean-rejected)";
         Err.Loc = locFor(I);
         Result.Diags.push_back(std::move(Err));
         return NodeResult::Rejected;
@@ -1351,6 +1393,34 @@ struct NetFuncBuilder {
     // (i64, pointers, vectors).
     if (isa<CastInst>(&I))
       return NodeResult::Skipped;
+
+    // Safe-select lowering (Stage B Core 2 Inc 3 Step 2.4): operand safety
+    // was already enforced upstream by runAllowedIRCheck (LOOM-MID-024,
+    // pipeline step 2 — it runs before LinearizeSSA and aborts on any
+    // diagnostic), so every select reaching here has pure, non-trapping,
+    // guaranteed-terminating operands and may lower EAGERLY.
+    // Integer/bool-typed selects carry no node of their own: GetWireFor
+    // builds the bit-select chain on demand (result = f ^ ((t ^ f) &
+    // (0 - c)) over n32 cells — exact for wrapping arithmetic and for the
+    // 0/1 boolean representation). The skip happens BEFORE node-id
+    // consumption (like casts/narrow ops) so the dense node-id invariant
+    // that the on-demand chain builders rely on (Out.Nodes[id] indexing)
+    // is preserved. Float-typed selects stay clean-rejected: f32/f64
+    // cells have no bit-select primitives (f64 is a boxed linear value),
+    // and routing them through n32 bitwise ops would mistype the net.
+    if (dyn_cast<SelectInst>(&I)) {
+      if (T.kind() == NetTypeKind::F32 || T.kind() == NetTypeKind::F64) {
+        MiddleEndDiagnostic Err;
+        Err.Code = "LOOM-MID-077";
+        Err.Message = "select on float-typed values: no bit-select "
+                      "primitives on f32/f64 cells (integer/bool selects "
+                      "only, Stage B Core 2 Inc 3 Step 2.4)";
+        Err.Loc = Loc;
+        Result.Diags.push_back(std::move(Err));
+        return NodeResult::Rejected;
+      }
+      return NodeResult::Skipped;
+    }
 
     // Narrow-width (i8/i16) binops and cmps are likewise deferred to
     // GetWireFor, which builds operand sign-extension + result masking
@@ -1501,9 +1571,9 @@ struct NetFuncBuilder {
       Err.Code = "LOOM-MID-079";
       Err.Message =
           StructuringMode
-              ? "switch terminator in multi-basic-block function: S1-S4 "
-                "structuring supports acyclic if/else diamonds only "
-                "(loops, switch, irreducible CFGs clean-rejected)"
+              ? "switch terminator in multi-basic-block function: "
+                "structuring supports if/else diamonds and natural loops "
+                "only (switch, irreducible CFGs clean-rejected)"
               : "control-flow terminator (branch/switch) in a "
                 "single-basic-block function: region structuring to "
                 "guarded branch nets not yet implemented; flat "
@@ -1520,15 +1590,6 @@ struct NetFuncBuilder {
       Err.Code = "LOOM-MID-076";
       Err.Message = "phi node: path-sensitive ownership lowering not "
                     "implemented in v1 (architecture §5.5)";
-      Err.Loc = Loc;
-      Result.Diags.push_back(std::move(Err));
-      return NodeResult::Rejected;
-    } else if (dyn_cast<SelectInst>(&I)) {
-      // Select lowering to net IR (guarded branch structure) is not
-      // implemented in v1 — clean-reject rather than emit wrong code (F4).
-      MiddleEndDiagnostic Err;
-      Err.Code = "LOOM-MID-077";
-      Err.Message = "select: net IR lowering not implemented in v1";
       Err.Loc = Loc;
       Result.Diags.push_back(std::move(Err));
       return NodeResult::Rejected;
@@ -2185,6 +2246,77 @@ struct NetFuncBuilder {
       ValueToWire[V] = Result;
       return Result;
     }
+    if (auto *SI = dyn_cast<SelectInst>(V)) {
+      // Safe-select lowering (Stage B Core 2 Inc 3 Step 2.4), built on
+      // demand like the cast/narrow/fcmp chains. Operand safety was
+      // enforced upstream (LOOM-MID-024); phaseANode deferred
+      // integer/bool-typed selects here. The eager bit-select identity
+      // over n32 cells:
+      //   result = f ^ ((t ^ f) & mask),  mask = 0 - c
+      // with c the 0/1 boolean condition wire: c=0 -> mask=0 -> result=f;
+      // c=1 -> mask=0xFFFFFFFF -> result=t. Exact for wrapping n32
+      // arithmetic, narrow (zero-extended) cells, and the 0/1 boolean
+      // representation; both operands are pure/non-trapping by the
+      // upstream guard, so eager evaluation is semantics-preserving
+      // (spec §6.8 guarded evaluation is only REQUIRED for
+      // trapping/diverging/effectful arms, which the guard excludes).
+      NetType STy;
+      MiddleEndDiagnostic STD;
+      if (!llvmTypeToNetType(SI->getType(), STy, STD) ||
+          STy.kind() == NetTypeKind::F32 || STy.kind() == NetTypeKind::F64) {
+        // Defensive mirror of the phaseANode type gate (float selects
+        // clean-reject there; unreachable via the pipeline).
+        STD.Code = "LOOM-MID-077";
+        STD.Message = "select on float-typed values: no bit-select "
+                      "primitives on f32/f64 cells";
+        STD.Loc = Loc;
+        Result.Diags.push_back(std::move(STD));
+        LegalizationFailed = true;
+        return UINT32_MAX;
+      }
+      std::uint32_t CW = GetWireFor(SI->getCondition(), Loc);
+      if (CW == UINT32_MAX)
+        return UINT32_MAX;
+      std::uint32_t TW = GetWireFor(SI->getTrueValue(), Loc);
+      if (TW == UINT32_MAX)
+        return UINT32_MAX;
+      std::uint32_t FW = GetWireFor(SI->getFalseValue(), Loc);
+      if (FW == UINT32_MAX)
+        return UINT32_MAX;
+      NetType Cell = NetType::n32(32, /*IsSigned=*/false);
+      // mask = 0 - c (wrapping: 0 -> 0x00000000, 1 -> 0xFFFFFFFF).
+      std::uint32_t Mask =
+          EmitConstBinop(PrimOp::N32Sub, CW, 0, Loc, /*ConstFirst=*/true);
+      if (Mask == UINT32_MAX)
+        return UINT32_MAX;
+      std::uint32_t Diff = EmitBinaryNode(PrimOp::N32Xor, TW, FW, Cell, Loc);
+      if (Diff == UINT32_MAX)
+        return UINT32_MAX;
+      std::uint32_t Masked =
+          EmitBinaryNode(PrimOp::N32And, Diff, Mask, Cell, Loc);
+      if (Masked == UINT32_MAX)
+        return UINT32_MAX;
+      std::uint32_t Res = EmitBinaryNode(PrimOp::N32Xor, FW, Masked, Cell, Loc);
+      if (Res == UINT32_MAX)
+        return UINT32_MAX;
+      // Retype the final wire/node to the select's result type (narrow
+      // widths and the boolean type letter are type-letter-sensitive
+      // positions, e.g. function returns — same pattern as the narrow
+      // binop and fcmp Not chains above).
+      for (NetWire &Wr : Out.Wires)
+        if (Wr.Id == Res) {
+          Wr.Type = STy;
+          break;
+        }
+      for (NetNode &N : Out.Nodes)
+        for (std::uint32_t Ow : N.OutputWires)
+          if (Ow == Res) {
+            N.Type = STy;
+            break;
+          }
+      ValueToWire[V] = Res;
+      return Res;
+    }
     return UINT32_MAX;
   }
 
@@ -2193,6 +2325,15 @@ struct NetFuncBuilder {
   /// never hold a NetNode* across GetWireFor, which can reallocate
   /// Out.Nodes).
   void connectOperands(Instruction &I) {
+    // Phi nodes never carry nodes of their own: in flat mode they are
+    // clean-rejected in Phase A; in structuring mode they are lowered by
+    // the region structurer (diamond live-outs, loop-carried state params).
+    // The structurer maps loop-carried phis into ValueToNode (as parameter
+    // Argument nodes), so without this guard connectOperands would wire the
+    // phi's operands into the Argument node's inputs — corrupted IR with
+    // dangling wires at emission.
+    if (isa<PHINode>(&I))
+      return;
     auto It = ValueToNode.find(&I);
     std::uint32_t NodeId;
     if (It != ValueToNode.end()) {
@@ -2600,44 +2741,157 @@ bool lowerFunctionToNet(Function &F, const loom::metadata::SideTable &ST,
 // is promoted to HasIO=true with pass-through io_start/io_finish markers
 // (asymmetric IO branches; VER-134 requires identical arm markings). A
 // region containing an IO diamond drops its own io_start/io_finish calls
-// (the entry function does not keep its own io_start/io_finish when IO is
-// inside the arms) and cleanly rejects its own IO operations (IO both
-// inside and outside arms is not yet representable — the emitter's IO
-// context cannot continue past an IO-arm Branch).
+// when ALL IO is inside the arms (the entry function does not keep its own
+// io_start/io_finish then). Mixed IO — own IO operations both outside and
+// inside branch arms in one region — is supported (Stage B Core 2 Inc 3):
+// the region keeps its io_start (top) and io_finish (bottom) calls and the
+// token threads sequentially through pre-branch ops -> Branch (arms thread
+// CurIO->NextIO) -> post-branch ops. NetIR cannot route token wires
+// through Branch nodes (LOOM-VER-131 fixes Branch arity to condition +
+// arm params/returns), so the structural chain skips the Branch — the
+// pre-branch token wire is consumed directly by the post-branch op — and
+// the emitter maps the pre-branch wire name to the post-branch context
+// (IvyEmitter IOContinuation redirects).
 //
-// Clean rejection (LOOM-MID-079): loops, switch, indirect branches,
-// invokes, irreducible CFGs, short-circuit &&/|| shapes (nested diamond
-// arms escaping their region), recursion, asymmetric early returns,
-// unreachable blocks, and mixed IO shapes.
+// Clean rejection (LOOM-MID-079): switch, indirect branches, invokes,
+// irreducible CFGs, short-circuit &&/|| shapes (nested diamond arms
+// escaping their region), asymmetric early returns, returns or io_finish
+// inside loop bodies, multi-exit/multi-entry loops, unreachable blocks,
+// and io_start() calls inside branch arms or loop bodies (the latter also
+// rejected upstream by the dynamic single-IO-root check, LOOM-MID-043).
+//
+// Natural loops (Stage B Core 2 Inc 3 Step 2.1): a natural loop lowers to
+// a RECURSIVE SUB-NET `<parent>.loop<N>` — params = loop-carried state
+// (header phis) + loop-invariant live-ins, returns = live-out slots; back
+// edges become a recursive Call to the sub-net itself (lazy ivm:graft
+// recursion, the same mechanism as direct recursion) and exit edges become
+// Returns of the slot values; the parent emits one Call with the initial
+// state. Nested loops recurse inside outer loop bodies; break/continue
+// lower to loop branches whose arms are exit-arm or continue-region
+// sub-nets. Direct/mutual recursion is allowed (precheck no longer rejects
+// call cycles); io_start() on call cycles stays rejected upstream
+// (LOOM-MID-042/043).
 
 /// A discovered S1 region: a single-entry block set with either a merge
-/// exit (an arm of a diamond) or a function-return exit (the top-level
-/// region or a both-return arm).
+/// exit (an arm of a diamond), a function-return exit (the top-level
+/// region or a both-return arm), or a loop exit (a region inside a loop
+/// body that ends at a back edge or a loop-exit edge).
 struct StructDiamond;
+struct StructLoop;
+struct StructLoopBranch;
 
 struct StructRegion {
   BasicBlock *Entry = nullptr;
-  BasicBlock *Exit = nullptr; // merge block; nullptr => function-return exit
+  BasicBlock *Exit = nullptr; // merge block; nullptr => function-return or
+                              // loop-body exit
   std::set<BasicBlock *> Blocks;
   struct Item {
-    BasicBlock *BB = nullptr;   // own block (plain block or diamond header)
-    StructDiamond *D = nullptr; // non-null => BB is D->Header
+    BasicBlock *BB = nullptr;       // own block (plain block or diamond header)
+    StructDiamond *D = nullptr;     // non-null => BB is D->Header
+    StructLoop *L = nullptr;        // non-null => BB is L->Header (whole loop
+                                    // claimed as one item; BB is NOT lowered
+                                    // in this region)
+    StructLoopBranch *LB = nullptr; // non-null => BB is LB->Header (loop
+                                    // branch inside a loop body)
   };
   std::vector<Item> Chain; // own-block chain in walk order
-  enum class EndKind { ExitEdge, Ret, Diamond } End = EndKind::Ret;
-  BasicBlock *EndBlock = nullptr;     // ExitEdge/Ret: the terminating block
+  enum class EndKind {
+    ExitEdge,
+    Ret,
+    Diamond,
+    /// Region inside a loop body ending at a back edge (EndBlock branches
+    /// to the loop header): the region emits the recursive sub-net Call and
+    /// returns its results.
+    LoopBack,
+    /// Region inside a loop body ending at a loop-exit edge (EndBlock
+    /// branches to the loop's exit block): the region returns the live-out
+    /// slot values at that edge.
+    LoopExit,
+    /// Region inside a loop body ending at a loop branch (EndLoopBranch).
+    LoopBranch,
+    /// Region ending at a loop whose exit block IS this region's Exit
+    /// (EndLoop): the region returns the loop Call's output wires.
+    Loop
+  } End = EndKind::Ret;
+  BasicBlock *EndBlock = nullptr;     // ExitEdge/Ret/LoopBack/LoopExit: the
+                                     // terminating block
   StructDiamond *EndDiamond = nullptr; // Diamond: the terminating diamond
+  StructLoopBranch *EndLoopBranch = nullptr; // LoopBranch: terminating branch
+  StructLoop *EndLoop = nullptr;      // Loop: the terminating loop
+  /// Loop context: the loop whose body this region structures (nullptr for
+  /// ordinary regions). Set at discovery from the structurer's loop stack.
+  StructLoop *LoopCtx = nullptr;
   // Discovery-time IO analysis (block-set scans).
   bool NaturalIO = false;      // any io_* call or IO-callee call in Blocks
   bool HasOwnIOOps = false;    // io print/flush/read calls in own blocks
   bool HasOwnIOStart = false;  // io_start calls in own blocks
   bool HasOwnIOFinish = false; // io_finish calls in own blocks
-  bool HasChildIODiamond = false;
+  bool HasChildIODiamond = false; // IO diamond/loop-branch/loop child
   bool ThreadedIO = false;     // IO context flows through the interface pair
-  bool PromotedPure = false;   // pure arm of an IO diamond (asymmetric)
+  bool PromotedPure = false;   // pure arm of an IO diamond/loop (asymmetric)
   std::set<Instruction *> DroppedCalls; // own io_start/io_finish calls dropped
   // Interface: exit-merge phi slots this region must produce (arm regions).
   std::vector<PHINode *> ReturnPhis;
+};
+
+/// A discovered natural loop (Stage B Core 2 Inc 3 Step 2.1). Lowers to a
+/// RECURSIVE SUB-NET `<parent>.loop<N>`: the loop body becomes a sub-net
+/// taking loop-carried state (header phis) + loop-invariant live-ins as
+/// parameters, evaluating the loop condition as a Branch whose "continue"
+/// arm calls the sub-net itself (lazy ivm:graft recursion) and whose "exit"
+/// arm returns the final state; the parent emits a single Call with the
+/// initial state.
+struct StructLoop {
+  Loop *L = nullptr;
+  BasicBlock *Header = nullptr;
+  BasicBlock *Preheader = nullptr; // unique predecessor outside the loop
+  BasicBlock *ExitBlock = nullptr; // unique exit-edge target outside the loop
+  std::set<BasicBlock *> Blocks;
+  std::string Name; // <parent>.loop<N>
+  /// Loop-carried state: non-token phis at the header, in phi order.
+  std::vector<PHINode *> StatePhis;
+  std::vector<NetType> StateTypes;
+  /// Loop-invariant live-ins (defined outside the loop, used inside),
+  /// deterministic first-use order.
+  std::vector<Value *> LiveIns;
+  std::vector<NetType> LiveInTypes;
+  /// Live-out slots (the sub-net's returns). Each slot carries the value
+  /// flowing out along each exit edge.
+  struct Slot {
+    NetType Type;
+    PHINode *ExitPhi = nullptr;   // non-null: phi at the exit block
+    Value *DirectValue = nullptr; // non-null: direct live-out value
+    /// exit-source block -> value flowing out along that edge
+    std::map<BasicBlock *, Value *> EdgeValues;
+  };
+  std::vector<Slot> Slots;
+  std::map<PHINode *, std::uint32_t> ExitPhiSlot; // exit phi -> slot index
+  bool LoopIO = false; // any IO in the loop body (LLVM-level scan)
+  StructRegion *TopRegion = nullptr; // loop-body top region (discovery)
+  // Filled at lowering (parent side):
+  std::vector<std::uint32_t> CallOutputWires;
+  std::uint32_t CallNodeId = UINT32_MAX;
+};
+
+/// A discovered loop branch: a conditional branch inside a loop body with
+/// at least one successor leaving the loop (back edge to the header or exit
+/// edge to the exit block), or a multi-latch split whose arms reconverge
+/// only outside the loop. Lowers to a Branch node whose arms are exit-arm
+/// sub-nets (owning the leaving edge) and/or continue-region sub-nets.
+struct StructLoopBranch {
+  BasicBlock *Header = nullptr; // block containing the CondBr
+  StructLoop *Loop = nullptr;
+  struct Arm {
+    enum class Kind { BackEdge, ExitEdge, Region } K = Kind::Region;
+    StructRegion *Region = nullptr; // Kind::Region: continue region
+    /// Values this arm needs (pre-union), deterministic order.
+    std::vector<Value *> Required;
+  };
+  /// Arms in SubNets order: [else (cond false), then (cond true)].
+  std::vector<Arm> Arms;
+  std::vector<Value *> LiveIns; // union over arms (Branch inputs 1..)
+  std::vector<std::uint32_t> OutputWires; // filled at lowering (slot wires)
+  bool IOBranch = false; // loop is IO-bearing: arms carry IO portals
 };
 
 struct StructDiamond {
@@ -2661,7 +2915,7 @@ public:
                      NetModule &OutMod, std::set<std::string> &Arms,
                      MiddleEndResult &Res)
       : F(Fn), M(Mod), ST(SideTable), IOMarking(IOMark), OutModule(OutMod),
-        ArmNames(Arms), Result(Res), DT(Fn), PDT(Fn) {}
+        ArmNames(Arms), Result(Res), DT(Fn), PDT(Fn), LI(DT) {}
 
   /// Runs S1-S4 for F, appending the parent NetFunction and all arm
   /// sub-nets to OutModule. Returns false on clean-reject (diagnostic
@@ -2716,14 +2970,20 @@ private:
   MiddleEndResult &Result;
   DominatorTree DT;
   PostDominatorTree PDT;
+  LoopInfo LI;
   const loom::metadata::FunctionRecord *Rec = nullptr;
   NetSourceLoc FuncLoc;
   std::string ParentName;
   std::deque<StructRegion> Regions;
   std::deque<StructDiamond> Diamonds;
+  std::deque<StructLoop> Loops;
+  std::deque<StructLoopBranch> LoopBranches;
   std::set<Value *> TokenValues;
   std::set<BasicBlock *> Visited;
+  std::set<Loop *> ClaimedLoops;
+  std::vector<StructLoop *> LoopStack; // active loop-body structuring stack
   std::uint32_t RegionCounter = 0;
+  std::uint32_t LoopCounter = 0;
 
   /// Emits a LOOM-MID-079 clean-reject diagnostic and returns false.
   bool reject(const std::string &Msg, const NetSourceLoc &Loc) {
@@ -2747,16 +3007,8 @@ private:
   // ---- prechecks ------------------------------------------------------
 
   bool precheck() {
-    // Loops are out of scope for S1-S4 structuring.
-    LoopInfo LI(DT);
-    for (BasicBlock &BB : F) {
-      if (LI.getLoopFor(&BB))
-        return reject("loop detected in function '" + ParentName +
-                          "': S1-S4 structuring supports acyclic if/else "
-                          "diamonds only (loops clean-rejected)",
-                      FuncLoc);
-    }
-    // Unsupported terminators.
+    // Unsupported terminators. (Natural loops are NO LONGER rejected here:
+    // Stage B Core 2 Inc 3 Step 2.1 lowers them to recursive sub-nets.)
     for (BasicBlock &BB : F) {
       Instruction *T = BB.getTerminator();
       if (!T)
@@ -2766,8 +3018,8 @@ private:
           isa<CleanupReturnInst>(T) || isa<CatchReturnInst>(T))
         return rejectAt(std::string("unsupported control-flow terminator '") +
                             T->getOpcodeName() +
-                            "': S1-S4 structuring supports acyclic if/else "
-                            "diamonds only (switch/indirect/invoke "
+                            "': structuring supports if/else diamonds and "
+                            "natural loops only (switch/indirect/invoke "
                             "clean-rejected)",
                         *T);
     }
@@ -2779,58 +3031,13 @@ private:
                           "' (curated cleanup should have eliminated it)",
                       FuncLoc);
     }
-    // Recursion (direct or indirect) is out of scope.
-    if (onCallCycle())
-      return reject("recursion (direct or indirect call cycle) involving '" +
-                        ParentName +
-                        "': recursion is out of scope for S1-S4 structuring",
-                    FuncLoc);
+    // Recursion (direct or indirect) is ALLOWED (Stage B Core 2 Inc 3 Step
+    // 2.1): calls lower to lazy ivm:graft nodes whose recursion unfolds only
+    // when executed (verified empirically on the pinned IVM). The dynamic
+    // single-IO-root rules for io_start() on call cycles remain enforced
+    // upstream by runSingleIORootCheck (LOOM-MID-042/043), independent of
+    // this structurer.
     return true;
-  }
-
-  /// True if F sits on a direct/indirect call cycle over the module's
-  /// lowerable call graph (same edge set as runIOEffectAnalysis).
-  bool onCallCycle() {
-    std::map<std::string, std::set<std::string>> CallGraph;
-    for (Function &G : M) {
-      if (G.isDeclaration() || G.getName().starts_with("llvm.") ||
-          isIOIntrinsicName(G.getName()) || isInLoomPublicHeader(G))
-        continue;
-      for (BasicBlock &BB : G) {
-        for (Instruction &I : BB) {
-          auto *CI = dyn_cast<CallInst>(&I);
-          if (!CI)
-            continue;
-          Function *Callee = CI->getCalledFunction();
-          if (!Callee || Callee->isDeclaration() ||
-              Callee->getName().starts_with("llvm.") ||
-              isIOIntrinsicName(Callee->getName()) ||
-              isInLoomPublicHeader(*Callee))
-            continue;
-          CallGraph[G.getName().str()].insert(Callee->getName().str());
-        }
-      }
-    }
-    // DFS from each callee of F; if F is reachable, F is on a cycle.
-    std::set<std::string> Callees;
-    auto It = CallGraph.find(ParentName);
-    if (It != CallGraph.end())
-      Callees = It->second;
-    std::set<std::string> Seen;
-    std::vector<std::string> WL(Callees.begin(), Callees.end());
-    while (!WL.empty()) {
-      std::string Cur = WL.back();
-      WL.pop_back();
-      if (Cur == ParentName)
-        return true;
-      if (!Seen.insert(Cur).second)
-        continue;
-      auto It2 = CallGraph.find(Cur);
-      if (It2 != CallGraph.end())
-        for (const std::string &Next : It2->second)
-          WL.push_back(Next);
-    }
-    return false;
   }
 
   // ---- token identification -------------------------------------------
@@ -2841,39 +3048,87 @@ private:
   /// in threaded IO mode they are rewired structurally, and anywhere else
   /// they lower through the ordinary ValueToWire machinery.
   bool identifyTokenValues() {
+    // Phase 1: token-returning io_* call results are tokens. This is
+    // order-independent (a single pass), so loop-carried token phis whose
+    // operands are defined in later blocks (the common loop shape) are
+    // classified correctly — the previous single fixpoint loop rejected
+    // such phis as "mixing" before converging (latent until loops were
+    // lowerable; Stage B Core 2 Inc 3 Step 2.1).
+    for (BasicBlock &BB : F) {
+      for (Instruction &I : BB) {
+        if (auto *CI = dyn_cast<CallInst>(&I)) {
+          Function *Callee = CI->getCalledFunction();
+          if (Callee && isIOIntrinsicName(Callee->getName()) &&
+              !CI->getType()->isVoidTy())
+            TokenValues.insert(&I);
+        }
+      }
+    }
+    // Phase 2: token-flow analysis over phis. For each phi, compute two
+    // flags by least fixpoint: CanBeToken (a token value can flow through
+    // it) and CanBeNonToken (a non-token value can flow through it):
+    //   - a non-phi operand that is a token (Phase 1) sets CanBeToken;
+    //   - any other non-phi operand sets CanBeNonToken;
+    //   - a phi operand propagates both flags from that phi.
+    // The flags converge monotonically regardless of operand definition
+    // order, so token-phi CYCLES classify correctly: a header phi and a
+    // latch/merge phi that reference each other (the common loop shape
+    // where the token bypasses an IO op on some path, e.g. conditional IO
+    // inside a loop body) form a strongly-connected component whose flags
+    // are uniform — an all-token SCC classifies as tokens in full, and an
+    // SCC that receives both a token and a non-token source rejects as
+    // mixing below. The previous defer-until-classified fixpoint
+    // deadlocked on such cycles (each phi waited for the other via
+    // AnyPending) and the final pass then misreported the all-token cycle
+    // as "mixing" — a false rejection of legitimate subset C++ (Watchdog
+    // Core 2 Inc 3 Finding 1).
+    std::set<PHINode *> PhiCanBeToken;
+    std::set<PHINode *> PhiCanBeNonToken;
     bool Changed = true;
     while (Changed) {
       Changed = false;
       for (BasicBlock &BB : F) {
         for (Instruction &I : BB) {
-          if (TokenValues.count(&I))
+          auto *P = dyn_cast<PHINode>(&I);
+          if (!P)
             continue;
-          if (auto *CI = dyn_cast<CallInst>(&I)) {
-            Function *Callee = CI->getCalledFunction();
-            if (Callee && isIOIntrinsicName(Callee->getName()) &&
-                !CI->getType()->isVoidTy()) {
-              TokenValues.insert(&I);
-              Changed = true;
-            }
-          } else if (auto *P = dyn_cast<PHINode>(&I)) {
-            bool AnyTok = false, AllTok = true;
-            for (Value *V : P->operands()) {
-              if (TokenValues.count(V))
-                AnyTok = true;
-              else
-                AllTok = false;
-            }
-            if (AnyTok && !AllTok)
-              return rejectAt("phi node mixing effect-token and non-token "
-                              "values (token/non-token merge has no net "
-                              "lowering)",
-                              I);
-            if (AllTok && P->getNumIncomingValues() > 0) {
-              TokenValues.insert(&I);
-              Changed = true;
+          for (Value *V : P->operands()) {
+            if (auto *OP = dyn_cast<PHINode>(V)) {
+              if (PhiCanBeToken.count(OP) &&
+                  PhiCanBeToken.insert(P).second)
+                Changed = true;
+              if (PhiCanBeNonToken.count(OP) &&
+                  PhiCanBeNonToken.insert(P).second)
+                Changed = true;
+            } else if (TokenValues.count(V)) {
+              if (PhiCanBeToken.insert(P).second)
+                Changed = true;
+            } else {
+              if (PhiCanBeNonToken.insert(P).second)
+                Changed = true;
             }
           }
         }
+      }
+    }
+    // Classify and validate. A phi that can carry BOTH token and
+    // non-token values merges the two — no net lowering exists for that.
+    // A phi that can carry only tokens is a token value; a phi that can
+    // carry no token is an ordinary value (this includes phi cycles with
+    // no token source, which are ordinary loop-carried state).
+    for (BasicBlock &BB : F) {
+      for (Instruction &I : BB) {
+        auto *P = dyn_cast<PHINode>(&I);
+        if (!P)
+          continue;
+        const bool CanTok = PhiCanBeToken.count(P);
+        if (CanTok && PhiCanBeNonToken.count(P))
+          return rejectAt("phi node mixing effect-token and non-token "
+                          "values (token/non-token merge has no net "
+                          "lowering)",
+                          I);
+        if (CanTok)
+          TokenValues.insert(&I);
       }
     }
     // Token-use validation: tokens may appear only as the token operand
@@ -2977,8 +3232,9 @@ private:
 
   /// S1: discovers one region. Blocks is the region's block set (caller
   /// computed); Exit is the merge block or nullptr for a function-return
-  /// exit; InheritedThreaded marks arms of an IO diamond; ShortcutPred is
-  /// the header H for empty (shortcut) arm regions where Entry == Exit.
+  /// or loop-body exit; InheritedThreaded marks arms of an IO diamond or
+  /// regions inside an IO-bearing loop; ShortcutPred is the header H for
+  /// empty (shortcut) arm regions where Entry == Exit.
   StructRegion *discoverRegion(BasicBlock *Entry, BasicBlock *Exit,
                                std::set<BasicBlock *> Blocks,
                                bool InheritedThreaded,
@@ -2988,6 +3244,14 @@ private:
     R->Exit = Exit;
     R->Blocks = std::move(Blocks);
     R->NaturalIO = scanNaturalIOBlocks(R->Blocks);
+    R->LoopCtx = LoopStack.empty() ? nullptr : LoopStack.back();
+    // Regions inside an IO-bearing loop are threaded-IO regions; pure ones
+    // are promoted (pass-through IO portals) so every arm of every loop
+    // branch carries identical HasIO markings (VER-134).
+    if (R->LoopCtx && R->LoopCtx->LoopIO) {
+      R->ThreadedIO = true;
+      R->PromotedPure = !R->NaturalIO;
+    }
 
     // Empty shortcut arm (H branches directly to the merge on this side):
     // the region owns the H->Exit edge and returns its phi inputs.
@@ -3012,6 +3276,26 @@ private:
                FuncLoc);
         return nullptr;
       }
+      // Natural-loop claim (Stage B Core 2 Inc 3 Step 2.1): when the walk
+      // reaches the header of an unclaimed natural loop whose blocks are
+      // contained in this region, the whole loop is claimed as ONE chain
+      // item and lowered to a recursive sub-net; the walk continues at the
+      // loop's exit block.
+      if (Loop *L = LI.getLoopFor(Cur)) {
+        if (L->getHeader() == Cur && !ClaimedLoops.count(L)) {
+          StructLoop *SL = discoverLoop(L, R);
+          if (!SL)
+            return nullptr;
+          R->Chain.push_back({Cur, nullptr, SL, nullptr});
+          Cur = SL->ExitBlock;
+          if (Cur == Exit) {
+            R->End = StructRegion::EndKind::Loop;
+            R->EndLoop = SL;
+            break;
+          }
+          continue;
+        }
+      }
       if (!OwnVisited.insert(Cur).second) {
         reject("loop back-edge during region discovery (loops are out of "
                "scope for S1-S4 structuring)",
@@ -3034,12 +3318,36 @@ private:
           R->EndBlock = Cur;
           break;
         }
+        // Loop-body edges: a back edge to the loop header or an exit edge
+        // to the loop's exit block terminates the region.
+        if (StructLoop *Ctx = R->LoopCtx) {
+          if (Succ == Ctx->Header) {
+            R->Chain.push_back({Cur, nullptr});
+            R->End = StructRegion::EndKind::LoopBack;
+            R->EndBlock = Cur;
+            break;
+          }
+          if (Succ == Ctx->ExitBlock) {
+            R->Chain.push_back({Cur, nullptr});
+            R->End = StructRegion::EndKind::LoopExit;
+            R->EndBlock = Cur;
+            break;
+          }
+        }
         if (!R->Blocks.count(Succ)) {
           reject("unsupported CFG shape: unconditional edge leaves its "
                  "structured region",
                  FuncLoc);
           return nullptr;
         }
+        // A nested loop header ahead: let the top-of-walk claim handle it
+        // (its phis are loop-carried state, not a diamond merge).
+        if (Loop *L = LI.getLoopFor(Succ))
+          if (L->getHeader() == Succ && !ClaimedLoops.count(L)) {
+            R->Chain.push_back({Cur, nullptr});
+            Cur = Succ;
+            continue;
+          }
         if (!Succ->phis().empty()) {
           rejectAt("phi node at a block that is not a structured "
                    "diamond merge",
@@ -3067,6 +3375,45 @@ private:
         if (auto *Node = PDT.getNode(Cur))
           if (auto *IDom = Node->getIDom())
             Merged = IDom->getBlock();
+        if (StructLoop *Ctx = R->LoopCtx) {
+          // Inside a loop body: successors leaving the loop must target the
+          // header (back edge) or the unique exit block.
+          for (BasicBlock *S : {T, E}) {
+            if (S == Ctx->Header || S == Ctx->ExitBlock)
+              continue;
+            if (!R->Blocks.count(S)) {
+              rejectAt("unsupported CFG shape: edge leaves the loop to a "
+                       "block that is neither the loop header nor the loop "
+                       "exit (multiple loop exits or irreducible control "
+                       "flow)",
+                       *BI);
+              return nullptr;
+            }
+          }
+          const bool TOut = (T == Ctx->Header || T == Ctx->ExitBlock);
+          const bool EOut = (E == Ctx->Header || E == Ctx->ExitBlock);
+          if (!TOut && !EOut && Merged && Merged != Cur &&
+              R->Blocks.count(Merged)) {
+            // Ordinary internal merge diamond (e.g. a continue-conditional
+            // whose arms reconverge at the latch inside the loop).
+            StructDiamond *D = discoverMergeDiamond(R, Cur, T, E, Merged);
+            if (!D)
+              return nullptr;
+            R->Chain.push_back({Cur, D});
+            Cur = Merged;
+            continue;
+          }
+          // Loop branch: exit arms (back edge / exit edge) and/or continue
+          // regions; also the multi-latch split whose arms reconverge only
+          // outside the loop.
+          StructLoopBranch *LB = discoverLoopBranch(R, Cur, T, E);
+          if (!LB)
+            return nullptr;
+          R->Chain.push_back({Cur, nullptr, nullptr, LB});
+          R->End = StructRegion::EndKind::LoopBranch;
+          R->EndLoopBranch = LB;
+          break;
+        }
         if (Merged && Merged != Cur &&
             (R->Blocks.count(Merged) || Merged == Exit)) {
           StructDiamond *D = discoverMergeDiamond(R, Cur, T, E, Merged);
@@ -3109,21 +3456,31 @@ private:
     }
 
     // Region-level IO mode finalization (after children are known).
-    for (auto &It : R->Chain)
+    for (auto &It : R->Chain) {
       if (It.D && It.D->IODiamond)
         R->HasChildIODiamond = true;
-    R->ThreadedIO = InheritedThreaded || R->HasChildIODiamond;
-    scanOwnIO(R);
-    if (R->HasOwnIOOps && R->ThreadedIO &&
-        (!InheritedThreaded || R->HasChildIODiamond)) {
-      reject("IO operations both inside and outside branch arms in '" +
-                 ParentName +
-                 "' are not yet representable: the emitter's IO context "
-                 "cannot continue past an IO-arm Branch (move the IO "
-                 "fully into the arms or fully outside)",
-             FuncLoc);
-      return nullptr;
+      if (It.LB && It.LB->IOBranch)
+        R->HasChildIODiamond = true;
+      if (It.L && It.L->LoopIO)
+        R->HasChildIODiamond = true;
     }
+    R->ThreadedIO = InheritedThreaded || R->HasChildIODiamond ||
+                    (R->LoopCtx && R->LoopCtx->LoopIO);
+    // Pure regions inside an IO-bearing loop are promoted (pass-through IO
+    // portals) so every arm of every loop branch carries identical HasIO
+    // markings (VER-134); regions with IO anywhere below mark themselves
+    // through the NetIR call graph instead.
+    if (R->LoopCtx && R->LoopCtx->LoopIO && !R->NaturalIO)
+      R->PromotedPure = true;
+    scanOwnIO(R);
+    // Mixed IO (own IO ops both outside and inside branch arms) is
+    // SUPPORTED (Stage B Core 2 Inc 3): the region keeps its own
+    // io_start/io_finish calls and the token threads sequentially through
+    // pre-branch ops -> Branch (arms thread CurIO->NextIO) -> post-branch
+    // ops. NetIR cannot route token wires through Branch nodes
+    // (LOOM-VER-131 fixes Branch arity), so the structural chain skips the
+    // Branch and the emitter maps the pre-branch wire name to the
+    // post-branch context (IvyEmitter IOContinuation).
     if (R->HasOwnIOStart && InheritedThreaded) {
       reject("io_start() call inside a branch arm of '" + ParentName +
                  "' (the dynamic single-IO-root check should have rejected "
@@ -3132,9 +3489,13 @@ private:
       return nullptr;
     }
     // Regions containing an IO diamond drop their own io_start/io_finish
-    // calls: the IO context flows through the interface pair and the arms
-    // carry the portal markers (task §2.2).
-    if (R->ThreadedIO && R->HasChildIODiamond) {
+    // calls ONLY when all IO is inside the arms (no own IO ops): the IO
+    // context flows through the interface pair and the arms carry the
+    // portal markers (task §2.2). Mixed regions (own IO ops both outside
+    // and inside arms) KEEP their io_start/io_finish calls — the token
+    // threads sequentially through pre-branch ops -> Branch arms ->
+    // post-branch ops (Stage B Core 2 Inc 3).
+    if (R->ThreadedIO && R->HasChildIODiamond && !R->HasOwnIOOps) {
       for (auto &It : R->Chain) {
         for (Instruction &I : *It.BB) {
           auto *CI = dyn_cast<CallInst>(&I);
@@ -3157,6 +3518,15 @@ private:
   StructDiamond *discoverMergeDiamond(StructRegion *R, BasicBlock *H,
                                       BasicBlock *T, BasicBlock *E,
                                       BasicBlock *Merged) {
+    // A loop header is never a diamond merge: its phis are loop-carried
+    // state, claimed by the loop discovery at the top of the region walk.
+    if (Loop *L = LI.getLoopFor(Merged))
+      if (L->getHeader() == Merged && !ClaimedLoops.count(L)) {
+        reject("loop header reached as a diamond merge (unsupported CFG "
+               "shape)",
+               FuncLoc);
+        return nullptr;
+      }
     std::set<BasicBlock *> ThenBlocks = armBlocks(T, Merged);
     std::set<BasicBlock *> ElseBlocks = armBlocks(E, Merged);
     for (BasicBlock *B : ThenBlocks)
@@ -3404,6 +3774,523 @@ private:
     return true;
   }
 
+  // ---- S1 loop discovery (Stage B Core 2 Inc 3 Step 2.1) -----------------
+  //
+  // A natural loop lowers to a RECURSIVE SUB-NET `<parent>.loop<N>`:
+  //   - Params  = [loop-carried state (header phis)..., loop live-ins...]
+  //   - Returns = [live-out slots...] (values flowing out along exit edges)
+  //   - Body    = the loop blocks structured by the same region walk, where
+  //               back edges become a recursive Call to the sub-net itself
+  //               (lazy ivm:graft recursion — unfolds only when executed)
+  //               and exit edges become Returns of the slot values.
+  // The parent emits a single Call with the initial state and maps the
+  // live-out values to the Call's output wires.
+
+  /// Blocks reachable from S within the loop, excluding the loop header
+  /// (back edges re-enter through the header, which belongs to the loop's
+  /// top region).
+  std::set<BasicBlock *> reachableWithin(BasicBlock *S, StructLoop *Ctx) {
+    std::set<BasicBlock *> Reach;
+    std::vector<BasicBlock *> WL = {S};
+    while (!WL.empty()) {
+      BasicBlock *Cur = WL.back();
+      WL.pop_back();
+      if (Cur == Ctx->Header || Reach.count(Cur))
+        continue;
+      if (!Ctx->Blocks.count(Cur))
+        continue;
+      Reach.insert(Cur);
+      for (BasicBlock *Succ : successors(Cur))
+        WL.push_back(Succ);
+    }
+    return Reach;
+  }
+
+  /// True if V is defined inside the given block set.
+  static bool definedInBlocks(Value *V, const std::set<BasicBlock *> &Blocks) {
+    auto *I = dyn_cast<Instruction>(V);
+    return I && Blocks.count(I->getParent());
+  }
+
+  /// Discovers and validates a natural loop, computes its interface
+  /// (state phis, live-ins, live-out slots), and structures its body.
+  /// Returns nullptr on clean-reject (diagnostic emitted).
+  ///
+  /// Loop region model: LoopInfo's block list covers only CYCLE blocks — a
+  /// break arm that bypasses the latch is dominated by the header but is not
+  /// in LoopInfo's loop. The structuring region is therefore computed from
+  /// dominance/post-dominance instead:
+  ///   X      = the first block on the post-dominator idom-chain from H that
+  ///            lies outside LoopInfo's loop (the loop exit: every path from
+  ///            H passes through it; break arms never post-dominate H);
+  ///   Region = { B != X : H dominates B and X post-dominates B }.
+  /// Break arms are dominated by H and post-dominated by X, so they are IN
+  /// the region; after-loop code is not post-dominated by X, so it is OUT.
+  /// All edges leaving the region must target X (unique exit), and all of
+  /// X's predecessors must lie inside the region.
+  StructLoop *discoverLoop(Loop *L, StructRegion *ParentRegion) {
+    BasicBlock *H = L->getHeader();
+    // Exit block X: walk the post-dominator idom-chain from H to the first
+    // block outside LoopInfo's cycle blocks.
+    BasicBlock *ExitBlock = nullptr;
+    {
+      BasicBlock *Cur = H;
+      while (Cur) {
+        if (!L->contains(Cur)) {
+          ExitBlock = Cur;
+          break;
+        }
+        auto *Node = PDT.getNode(Cur);
+        Cur = (Node && Node->getIDom()) ? Node->getIDom()->getBlock() : nullptr;
+      }
+    }
+    if (!ExitBlock)
+      return rejectLoop("loop has no exit block (infinite loops are not "
+                         "lowerable)",
+                        H);
+    if (ExitBlock == H)
+      return rejectLoop("internal error: loop exit block is the header", H);
+    if (!DT.dominates(H, ExitBlock))
+      return rejectLoop("loop exit block is reachable without passing the "
+                         "loop header (unsupported CFG shape)",
+                        H);
+    // Region: blocks dominated by the header, post-dominated by the exit,
+    // and reachable from the header WITHOUT passing through the exit.
+    // The reachability condition keeps a SEQUENTIAL following loop (whose
+    // header is this loop's exit block) out of this loop's region — its
+    // blocks are reachable from H only through X.
+    std::set<BasicBlock *> ReachNoX;
+    {
+      std::vector<BasicBlock *> WL = {H};
+      while (!WL.empty()) {
+        BasicBlock *Cur = WL.back();
+        WL.pop_back();
+        if (Cur == ExitBlock || ReachNoX.count(Cur))
+          continue;
+        ReachNoX.insert(Cur);
+        for (BasicBlock *Succ : successors(Cur))
+          WL.push_back(Succ);
+      }
+    }
+    std::set<BasicBlock *> RegionBlocks;
+    for (BasicBlock *B : ReachNoX) {
+      if (B == ExitBlock)
+        continue;
+      if (DT.dominates(H, B) && PDT.dominates(ExitBlock, B))
+        RegionBlocks.insert(B);
+    }
+    // Containment: the whole region must lie inside the current region.
+    for (BasicBlock *B : RegionBlocks)
+      if (!ParentRegion->Blocks.count(B))
+        return rejectLoop("loop escapes its structured region (irreducible "
+                           "control flow)",
+                          H);
+    // Single entry: exactly one predecessor outside the region.
+    BasicBlock *Preheader = nullptr;
+    for (BasicBlock *P : predecessors(H)) {
+      if (RegionBlocks.count(P))
+        continue;
+      if (Preheader)
+        return rejectLoop("loop header has multiple entry edges (irreducible "
+                           "control flow)",
+                          H);
+      Preheader = P;
+    }
+    if (!Preheader)
+      return rejectLoop("loop header has no predecessor outside the loop",
+                        H);
+    // Exit edges: all edges leaving the region must target X. X's
+    // predecessors must lie inside the region — UNLESS X is itself the
+    // header of a following (sequential) loop, whose back-edge predecessors
+    // legitimately lie outside this region; in that case X's phis are the
+    // following loop's state and this loop's live-outs flow into them
+    // through the exit-phi slots.
+    for (BasicBlock *B : RegionBlocks) {
+      for (BasicBlock *Succ : successors(B)) {
+        if (RegionBlocks.count(Succ))
+          continue;
+        if (Succ != ExitBlock)
+          return rejectLoop("loop has multiple exit targets (unsupported "
+                             "CFG shape)",
+                            H);
+      }
+    }
+    Loop *ExitLoop = LI.getLoopFor(ExitBlock);
+    const bool ExitIsLoopHeader =
+        ExitLoop && ExitLoop->getHeader() == ExitBlock;
+    if (!ExitIsLoopHeader)
+      for (BasicBlock *P : predecessors(ExitBlock))
+        if (!RegionBlocks.count(P))
+          return rejectLoop("loop exit block has a predecessor outside the "
+                             "loop (unsupported CFG shape)",
+                            H);
+    // Rejected inside loop bodies: function returns (the sub-net returns
+    // live-out slots, not function values) and io_finish calls (dynamic
+    // multi-finish violates the IO contract). io_start() in a loop body is
+    // already rejected upstream by the dynamic single-IO-root check
+    // (LOOM-MID-043).
+    for (BasicBlock *B : RegionBlocks) {
+      if (isa<ReturnInst>(B->getTerminator()))
+        return rejectLoop("return inside a loop body (unsupported: the loop "
+                          "sub-net returns live-out slots, not function "
+                          "values)",
+                          B);
+      for (Instruction &I : *B) {
+        auto *CI = dyn_cast<CallInst>(&I);
+        if (!CI)
+          continue;
+        Function *Callee = CI->getCalledFunction();
+        if (Callee && Callee->getName().starts_with("_ZN4inet9io_finishE"))
+          return rejectLoop("io_finish() call inside a loop body (dynamic "
+                             "multi-finish violates the single-IO-root "
+                             "contract)",
+                            B);
+      }
+    }
+
+    StructLoop *SL = &Loops.emplace_back();
+    SL->L = L;
+    SL->Header = H;
+    SL->Preheader = Preheader;
+    SL->ExitBlock = ExitBlock;
+    SL->Blocks = std::move(RegionBlocks);
+    SL->Name = ParentName + ".loop" + std::to_string(LoopCounter++);
+    SL->LoopIO = scanNaturalIOBlocks(SL->Blocks);
+
+    // Loop-carried state: non-token phis at the header (token phis are
+    // excluded — effect tokens cross the sub-net boundary through the
+    // structural IO portals, never as values).
+    for (PHINode &P : H->phis()) {
+      if (TokenValues.count(&P))
+        continue;
+      if (!P.getIncomingValueForBlock(Preheader))
+        return rejectLoop("loop-carried phi missing an initial value on the "
+                          "preheader edge",
+                          H);
+      NetType T;
+      MiddleEndDiagnostic Dg;
+      if (!llvmTypeToNetType(P.getType(), T, Dg))
+        return rejectLoop("unsupported loop-carried phi type", H);
+      SL->StatePhis.push_back(&P);
+      SL->StateTypes.push_back(T);
+    }
+
+    // Loop-invariant live-ins: values defined outside the loop and used
+    // inside it. Deterministic order: function block order, instruction
+    // order, operand order, first occurrence. Phi inputs on edges from
+    // OUTSIDE the loop (initial values) are excluded — they are wired at
+    // the parent's initial Call, not inside the loop; phi inputs on back
+    // edges are scanned (a loop-invariant next value is a genuine live-in).
+    // Exit-phi inputs defined outside the loop are included (they flow out
+    // through exit arms inside the sub-net).
+    {
+      std::set<Value *> Seen;
+      auto Add = [&](Value *V) {
+        if (!V || isa<Constant>(V) || isa<BasicBlock>(V) || isa<Function>(V))
+          return;
+        if (TokenValues.count(V))
+          return;
+        if (definedInBlocks(V, SL->Blocks))
+          return;
+        if (Seen.insert(V).second)
+          SL->LiveIns.push_back(V);
+      };
+      for (BasicBlock &BB : F) {
+        if (!SL->Blocks.count(&BB))
+          continue;
+        for (Instruction &I : BB) {
+          if (isa<DbgInfoIntrinsic>(I) || isa<LifetimeIntrinsic>(I))
+            continue;
+          if (auto *P = dyn_cast<PHINode>(&I)) {
+            for (unsigned Ix = 0; Ix < P->getNumIncomingValues(); ++Ix) {
+              if (!SL->Blocks.count(P->getIncomingBlock(Ix)))
+                continue; // initial value: wired at the parent Call
+              Add(P->getIncomingValue(Ix));
+            }
+            continue;
+          }
+          for (Value *Op : I.operands())
+            Add(Op);
+        }
+      }
+      for (PHINode &P : ExitBlock->phis()) {
+        if (TokenValues.count(&P))
+          continue;
+        for (unsigned Ix = 0; Ix < P.getNumIncomingValues(); ++Ix) {
+          // Only inputs on edges from INSIDE the region flow out through
+          // this loop's exit arms; inputs on other edges (e.g. a sequential
+          // following loop's back edge into its own header) belong to that
+          // loop, not to this one.
+          if (!SL->Blocks.count(P.getIncomingBlock(Ix)))
+            continue;
+          Add(P.getIncomingValue(Ix));
+        }
+      }
+      for (Value *V : SL->LiveIns) {
+        NetType T;
+        MiddleEndDiagnostic Dg;
+        if (!llvmTypeToNetType(V->getType(), T, Dg))
+          return rejectLoop("unsupported loop live-in type", H);
+        SL->LiveInTypes.push_back(T);
+      }
+    }
+
+    // Live-out slots: (a) non-token phis at the exit block (per-edge value
+    // = the phi input for that edge's source); (b) direct live-outs —
+    // values defined inside the loop and used outside it other than via an
+    // exit phi (per-edge value = the value itself; it must dominate every
+    // exit edge source so it is available at each exit arm).
+    for (PHINode &P : ExitBlock->phis()) {
+      if (TokenValues.count(&P))
+        continue;
+      NetType T;
+      MiddleEndDiagnostic Dg;
+      if (!llvmTypeToNetType(P.getType(), T, Dg))
+        return rejectLoop("unsupported loop exit phi type", H);
+      StructLoop::Slot S;
+      S.Type = T;
+      S.ExitPhi = &P;
+      for (BasicBlock *B : predecessors(ExitBlock)) {
+        Value *V = P.getIncomingValueForBlock(B);
+        if (!V)
+          return rejectLoop("loop exit phi missing an input for an exit "
+                            "edge",
+                            H);
+        S.EdgeValues[B] = V;
+      }
+      SL->ExitPhiSlot[&P] = SL->Slots.size();
+      SL->Slots.push_back(std::move(S));
+    }
+    {
+      std::set<Value *> Seen;
+      for (BasicBlock &BB : F) {
+        if (SL->Blocks.count(&BB))
+          continue;
+        for (Instruction &I : BB) {
+          if (isa<DbgInfoIntrinsic>(I) || isa<LifetimeIntrinsic>(I))
+            continue;
+          // Uses via an exit phi are covered by the exit-phi slots.
+          if (auto *P = dyn_cast<PHINode>(&I))
+            if (P->getParent() == ExitBlock)
+              continue;
+          for (Value *Op : I.operands()) {
+            if (!Op || isa<Constant>(Op) || isa<BasicBlock>(Op) ||
+                isa<Function>(Op))
+              continue;
+            if (TokenValues.count(Op))
+              continue;
+            if (!definedInBlocks(Op, SL->Blocks))
+              continue;
+            if (!Seen.insert(Op).second)
+              continue;
+            auto *DefI = cast<Instruction>(Op);
+            for (BasicBlock *B : predecessors(ExitBlock))
+              if (!DT.dominates(DefI->getParent(), B))
+                return rejectLoop("loop live-out value is not available at "
+                                  "every exit edge (unsupported CFG shape)",
+                                  H);
+            NetType T;
+            MiddleEndDiagnostic Dg;
+            if (!llvmTypeToNetType(Op->getType(), T, Dg))
+              return rejectLoop("unsupported loop live-out type", H);
+            StructLoop::Slot S;
+            S.Type = T;
+            S.DirectValue = Op;
+            for (BasicBlock *B : predecessors(ExitBlock))
+              S.EdgeValues[B] = Op;
+            SL->Slots.push_back(std::move(S));
+          }
+        }
+      }
+    }
+
+    // Structure the loop body: the top region walks the loop blocks with
+    // this loop as context; back edges and exit edges terminate regions.
+    ClaimedLoops.insert(L);
+    LoopStack.push_back(SL);
+    std::set<BasicBlock *> BodyBlocks = SL->Blocks;
+    StructRegion *Top =
+        discoverRegion(H, nullptr, std::move(BodyBlocks), SL->LoopIO,
+                       /*ShortcutPred=*/nullptr);
+    LoopStack.pop_back();
+    if (!Top)
+      return nullptr;
+    SL->TopRegion = Top;
+    for (BasicBlock *B : SL->Blocks)
+      if (!Visited.count(B))
+        return rejectLoop("loop body block is not covered by any structured "
+                          "region (unsupported CFG shape)",
+                          B);
+    return SL;
+  }
+
+  /// Clean-reject helper for loop discovery (LOOM-MID-079).
+  StructLoop *rejectLoop(const std::string &Msg, BasicBlock *BB) {
+    NetSourceLoc Loc = FuncLoc;
+    if (BB && BB->getTerminator() && BB->getTerminator()->getDebugLoc()) {
+      Loc.Line = BB->getTerminator()->getDebugLoc().getLine();
+      Loc.Column = BB->getTerminator()->getDebugLoc().getCol();
+    }
+    reject(Msg, Loc);
+    return nullptr;
+  }
+
+  /// Discovers a loop branch: a conditional branch inside a loop body with
+  /// a successor leaving the loop (back edge or exit edge), or a multi-latch
+  /// split whose arms reconverge only outside the loop. Arms are exit-arm
+  /// sub-nets (owning the leaving edge) and/or continue-region sub-nets.
+  StructLoopBranch *discoverLoopBranch(StructRegion *R, BasicBlock *Cur,
+                                       BasicBlock *T, BasicBlock *E) {
+    StructLoop *Ctx = R->LoopCtx;
+    StructLoopBranch *LB = &LoopBranches.emplace_back();
+    LB->Header = Cur;
+    LB->Loop = Ctx;
+    LB->IOBranch = Ctx->LoopIO;
+    // Arms in SubNets order: [else (cond false = E), then (cond true = T)].
+    for (BasicBlock *S : {E, T}) {
+      StructLoopBranch::Arm A;
+      if (S == Ctx->Header) {
+        A.K = StructLoopBranch::Arm::Kind::BackEdge;
+        for (PHINode *P : Ctx->StatePhis) {
+          Value *V = P->getIncomingValueForBlock(Cur);
+          if (!V) {
+            rejectAt("loop-carried phi missing an input for a back edge",
+                     *P);
+            return nullptr;
+          }
+          A.Required.push_back(V);
+        }
+        for (Value *V : Ctx->LiveIns)
+          A.Required.push_back(V);
+      } else if (S == Ctx->ExitBlock) {
+        A.K = StructLoopBranch::Arm::Kind::ExitEdge;
+        for (auto &Slot : Ctx->Slots) {
+          auto It = Slot.EdgeValues.find(Cur);
+          if (It == Slot.EdgeValues.end()) {
+            rejectAt("internal error: no live-out slot value for exit edge",
+                     *Cur->getTerminator());
+            return nullptr;
+          }
+          A.Required.push_back(It->second);
+        }
+      } else {
+        A.K = StructLoopBranch::Arm::Kind::Region;
+        if (S == Cur) {
+          rejectAt("self-referential block inside a loop body outside the "
+                   "loop header (unsupported CFG shape)",
+                   *Cur->getTerminator());
+          return nullptr;
+        }
+        std::set<BasicBlock *> Sub = reachableWithin(S, Ctx);
+        A.Region = discoverRegion(S, nullptr, std::move(Sub), Ctx->LoopIO,
+                                  /*ShortcutPred=*/nullptr);
+        if (!A.Region)
+          return nullptr;
+        if (!computeLoopRegionLiveIns(A.Region, A.Required))
+          return nullptr;
+      }
+      LB->Arms.push_back(std::move(A));
+    }
+    // Union over arms (else first), deduplicated, deterministic.
+    std::set<Value *> Seen;
+    for (auto &A : LB->Arms)
+      for (Value *V : A.Required)
+        if (Seen.insert(V).second)
+          LB->LiveIns.push_back(V);
+    return LB;
+  }
+
+  /// Computes the values a loop-body region needs from OUTSIDE itself (its
+  /// parameter list): scanned operand uses, nested loop-branch union values,
+  /// nested loops' external requirements, and end-required values (recursive
+  /// call arguments at back edges, slot values at exit edges). Values defined
+  /// inside the region's blocks are produced there (including via nested
+  /// loop Call output mappings) and are not parameters.
+  bool computeLoopRegionLiveIns(StructRegion *R, std::vector<Value *> &Out) {
+    StructLoop *Ctx = R->LoopCtx;
+    std::set<Value *> Seen;
+    auto Add = [&](Value *V) {
+      if (!V || isa<Constant>(V) || isa<BasicBlock>(V) || isa<Function>(V))
+        return;
+      if (TokenValues.count(V))
+        return;
+      if (definedInBlocks(V, R->Blocks))
+        return;
+      if (Seen.insert(V).second)
+        Out.push_back(V);
+    };
+    // Blocks claimed by loops nested INSIDE this loop are lowered inside
+    // those loops' sub-nets; their instructions are not scanned here, but
+    // the nested Call sites' requirements are added below. (Ancestor loops
+    // also contain these blocks — only strict subloops of the current
+    // context count.)
+    auto InNestedLoop = [&](BasicBlock *B) {
+      for (Loop *L : ClaimedLoops)
+        if (L != Ctx->L && Ctx->L->contains(L) && L->contains(B))
+          return true;
+      return false;
+    };
+    // (1) Operand scan over the region's own blocks (function order).
+    for (BasicBlock &BB : F) {
+      if (!R->Blocks.count(&BB) || InNestedLoop(&BB))
+        continue;
+      for (Instruction &I : BB) {
+        if (isa<DbgInfoIntrinsic>(I) || isa<LifetimeIntrinsic>(I))
+          continue;
+        if (auto *P = dyn_cast<PHINode>(&I)) {
+          for (unsigned Ix = 0; Ix < P->getNumIncomingValues(); ++Ix) {
+            if (!Ctx->Blocks.count(P->getIncomingBlock(Ix)))
+              continue;
+            Add(P->getIncomingValue(Ix));
+          }
+          continue;
+        }
+        for (Value *Op : I.operands())
+          Add(Op);
+      }
+    }
+    // (2) Chain items: nested loops' Call-site requirements and nested
+    // loop-branch union values.
+    for (auto &It : R->Chain) {
+      if (It.L) {
+        StructLoop *Nested = It.L;
+        for (PHINode *P : Nested->StatePhis)
+          Add(P->getIncomingValueForBlock(Nested->Preheader));
+        for (Value *V : Nested->LiveIns)
+          Add(V);
+      }
+      if (It.LB)
+        for (Value *V : It.LB->LiveIns)
+          Add(V);
+      if (It.D)
+        for (Value *V : It.D->LiveIns)
+          Add(V);
+    }
+    // (3) End-required values.
+    switch (R->End) {
+    case StructRegion::EndKind::LoopBack:
+      for (PHINode *P : Ctx->StatePhis)
+        Add(P->getIncomingValueForBlock(R->EndBlock));
+      for (Value *V : Ctx->LiveIns)
+        Add(V);
+      break;
+    case StructRegion::EndKind::LoopExit:
+      for (auto &Slot : Ctx->Slots) {
+        auto It = Slot.EdgeValues.find(R->EndBlock);
+        if (It != Slot.EdgeValues.end())
+          Add(It->second);
+      }
+      break;
+    case StructRegion::EndKind::ExitEdge:
+      for (PHINode *P : R->ReturnPhis)
+        Add(P->getIncomingValueForBlock(R->EndBlock));
+      break;
+    default:
+      break;
+    }
+    return true;
+  }
+
   // ---- S2-S4: lowering -------------------------------------------------
 
   /// Wire type lookup helper.
@@ -3468,14 +4355,38 @@ private:
           Callee && isIOIntrinsicName(Callee->getName());
       if (R->ThreadedIO && IsIOCall) {
         StringRef CN = Callee->getName();
-        if (CN.starts_with("_ZN4inet8io_startEv"))
-          continue; // dropped (ChildIO region) — rejected earlier for arms
+        if (CN.starts_with("_ZN4inet8io_startEv")) {
+          // Dropped calls never reach here (DroppedCalls check above) and
+          // arms with their own io_start were rejected at discovery. A
+          // KEPT own io_start (mixed region, Stage B Core 2 Inc 3) is the
+          // region's IO anchor: its output wire starts the structural
+          // token chain.
+          if (CurIOWire != UINT32_MAX)
+            return rejectAt("internal error: duplicate io_start anchor in "
+                            "threaded region",
+                            I);
+          auto It = B.ValueToNode.find(&I);
+          if (It == B.ValueToNode.end())
+            return rejectAt("internal error: io_start node missing", I);
+          auto OutIt = B.NodeToOutputWire.find(It->second);
+          if (OutIt == B.NodeToOutputWire.end())
+            return rejectAt("internal error: io_start output wire missing",
+                            I);
+          CurIOWire = OutIt->second;
+          continue;
+        }
         if (CN.starts_with("_ZN4inet9io_finishE")) {
-          if (R->HasChildIODiamond)
-            continue; // dropped (task §2.2: no own io_finish when IO is
-                      // inside the arms)
-          // Inherited arm with its own io_finish call: real IOFinish node
-          // consuming the structural chain end.
+          if (R->HasChildIODiamond && !R->HasOwnIOOps)
+            continue; // dropped (task §2.2: no own io_finish when all IO
+                      // is inside the arms) — unreachable (DroppedCalls
+                      // check above); defensive mirror of the discovery-
+                      // time drop condition
+          // Kept own io_finish (inherited arm, or mixed region): real
+          // IOFinish node consuming the structural chain end.
+          if (CurIOWire == UINT32_MAX)
+            return rejectAt("internal error: io_finish before any io_start "
+                            "anchor in threaded region",
+                            I);
           auto It = B.ValueToNode.find(&I);
           if (It == B.ValueToNode.end())
             return rejectAt("internal error: io_finish node missing", I);
@@ -3483,6 +4394,10 @@ private:
           continue;
         }
         // io print/flush/read op: structural token chain.
+        if (CurIOWire == UINT32_MAX)
+          return rejectAt("internal error: IO op before any io_start anchor "
+                          "in threaded region",
+                          I);
         auto It = B.ValueToNode.find(&I);
         if (It == B.ValueToNode.end())
           return rejectAt("internal error: IO op node missing", I);
@@ -3621,6 +4536,302 @@ private:
     return true;
   }
 
+  // ---- Loop lowering (Stage B Core 2 Inc 3 Step 2.1) --------------------
+
+  /// Creates a multi-output Call node (loop sub-net call or recursive
+  /// back-edge call) with the given argument wires; returns the node id and
+  /// fills OutputWires with fresh slot-typed wires.
+  std::uint32_t addLoopCallNode(NetFuncBuilder &B, const std::string &Callee,
+                                const std::vector<std::uint32_t> &ArgWires,
+                                const std::vector<NetType> &SlotTypes,
+                                const NetSourceLoc &Loc,
+                                std::vector<std::uint32_t> &OutWires) {
+    NetType CallTy = SlotTypes.empty() ? NetType::boolean() : SlotTypes[0];
+    std::uint32_t NodeId = B.AddNode(NetNodeKind::Call, CallTy, Loc);
+    if (NodeId >= B.Out.Nodes.size())
+      return UINT32_MAX;
+    B.Out.Nodes[NodeId].CalleeName = Callee;
+    for (std::uint32_t W : ArgWires)
+      attachInput(B, NodeId, W);
+    if (SlotTypes.empty())
+      B.VoidCallNodes.insert(NodeId);
+    for (size_t Ix = 0; Ix < SlotTypes.size(); ++Ix) {
+      std::uint32_t Wid = B.NextWireId++;
+      NetWire W;
+      W.Id = Wid;
+      W.Type = SlotTypes[Ix];
+      W.Producer = {NodeId, static_cast<std::uint32_t>(Ix)};
+      W.Consumer = {UINT32_MAX, UINT32_MAX};
+      B.Out.Wires.push_back(std::move(W));
+      B.Out.Nodes[NodeId].OutputWires.push_back(Wid);
+      OutWires.push_back(Wid);
+    }
+    return NodeId;
+  }
+
+  /// Builds the loop sub-net function (recursive body) and appends it to
+  /// the module. ParamTypes = [state..., live-ins...]; ReturnTypes = slots.
+  bool buildLoop(StructLoop *SL) {
+    NetFunction NF;
+    NF.QualifiedName = SL->Name;
+    NF.Loc = FuncLoc;
+    NF.EffectSummary = "unknown";
+    NF.HasIO = false; // set post-hoc by finalizeArmIOMarking (VER-122 mirror)
+    ArmNames.insert(NF.QualifiedName);
+
+    NetFuncBuilder LB(NF, Result, FuncLoc);
+    LB.StructuringMode = true;
+    std::vector<std::pair<Value *, NetType>> Params;
+    for (size_t Ix = 0; Ix < SL->StatePhis.size(); ++Ix)
+      Params.push_back({SL->StatePhis[Ix], SL->StateTypes[Ix]});
+    for (size_t Ix = 0; Ix < SL->LiveIns.size(); ++Ix)
+      Params.push_back({SL->LiveIns[Ix], SL->LiveInTypes[Ix]});
+    std::vector<NetType> SlotTypes;
+    for (auto &Slot : SL->Slots)
+      SlotTypes.push_back(Slot.Type);
+    if (!lowerRegion(SL->TopRegion, NF, LB, Params, SlotTypes,
+                     /*IsTopLevel=*/false))
+      return false;
+    OutModule.Functions.push_back(std::move(NF));
+    return true;
+  }
+
+  /// Parent-side loop lowering: builds the loop sub-net, emits the initial
+  /// Call with the preheader state, and maps live-out values to the Call's
+  /// output wires. The structural IO token chain skips the Call (NetIR
+  /// cannot route token wires through Call nodes — VER-123); the emitter
+  /// redirects the pre-call wire name to the post-call context.
+  bool lowerLoopCall(StructLoop *SL, NetFuncBuilder &B) {
+    NetSourceLoc Loc = FuncLoc;
+    if (SL->Header->getTerminator()->getDebugLoc()) {
+      Loc.Line = SL->Header->getTerminator()->getDebugLoc().getLine();
+      Loc.Column = SL->Header->getTerminator()->getDebugLoc().getCol();
+    }
+    if (!buildLoop(SL))
+      return false;
+    std::vector<NetType> SlotTypes;
+    for (auto &Slot : SL->Slots)
+      SlotTypes.push_back(Slot.Type);
+    std::vector<std::uint32_t> ArgWires;
+    for (PHINode *P : SL->StatePhis) {
+      std::uint32_t W = UINT32_MAX;
+      // Sequential loops: when this loop's header was a PREVIOUS loop's exit
+      // block, the previous loop mapped this phi as one of its exit-phi
+      // slots, and that slot wire carries exactly the value flowing into P
+      // along the preheader edge (the previous loop's exit arm returned the
+      // phi input for that edge). Prefer it over wiring the init value
+      // directly — the init value itself may be internal to the previous
+      // loop and have no parent wire.
+      bool prevExitSlot = false;
+      for (StructLoop &Prev : Loops) {
+        if (&Prev != SL && Prev.ExitBlock == SL->Header &&
+            Prev.CallNodeId != UINT32_MAX) {
+          prevExitSlot = true;
+          break;
+        }
+      }
+      if (prevExitSlot) {
+        auto It = B.ValueToWire.find(P);
+        if (It != B.ValueToWire.end())
+          W = It->second;
+      }
+      if (W == UINT32_MAX) {
+        W = wireFor(B, P->getIncomingValueForBlock(SL->Preheader), Loc);
+        if (W == UINT32_MAX)
+          return false;
+      }
+      ArgWires.push_back(W);
+    }
+    for (Value *V : SL->LiveIns) {
+      std::uint32_t W = wireFor(B, V, Loc);
+      if (W == UINT32_MAX)
+        return false;
+      ArgWires.push_back(W);
+    }
+    std::uint32_t NodeId =
+        addLoopCallNode(B, SL->Name, ArgWires, SlotTypes, Loc,
+                        SL->CallOutputWires);
+    if (NodeId == UINT32_MAX)
+      return reject("internal error: loop Call node missing", Loc);
+    SL->CallNodeId = NodeId;
+    // Live-out mapping: exit phis and direct live-outs read the Call outputs.
+    for (size_t Ix = 0; Ix < SL->Slots.size(); ++Ix) {
+      if (SL->Slots[Ix].ExitPhi)
+        B.ValueToWire[SL->Slots[Ix].ExitPhi] = SL->CallOutputWires[Ix];
+      if (SL->Slots[Ix].DirectValue)
+        B.ValueToWire[SL->Slots[Ix].DirectValue] = SL->CallOutputWires[Ix];
+    }
+    return true;
+  }
+
+  /// Builds one arm sub-net of a loop branch: a continue region (lowered
+  /// like a diamond arm) or an exit arm owning a back edge (recursive Call
+  /// + Return of its results) or an exit edge (Return of the slot values at
+  /// that edge).
+  bool buildLoopBranchArm(StructLoopBranch *LB, size_t ArmIx,
+                          const std::vector<NetType> &LiveInTypes,
+                          const std::vector<NetType> &SlotTypes,
+                          std::string &OutName) {
+    StructLoopBranch::Arm &A = LB->Arms[ArmIx];
+    StructLoop *Ctx = LB->Loop;
+    NetFunction AF;
+    AF.QualifiedName =
+        ParentName + ".region" + std::to_string(RegionCounter++);
+    AF.Loc = FuncLoc;
+    AF.EffectSummary = "unknown";
+    AF.HasIO = false; // set post-hoc by finalizeArmIOMarking
+    ArmNames.insert(AF.QualifiedName);
+
+    NetFuncBuilder AB(AF, Result, FuncLoc);
+    AB.StructuringMode = true;
+
+    if (A.K == StructLoopBranch::Arm::Kind::Region) {
+      std::vector<std::pair<Value *, NetType>> Params;
+      for (size_t Ix = 0; Ix < LB->LiveIns.size(); ++Ix)
+        Params.push_back({LB->LiveIns[Ix], LiveInTypes[Ix]});
+      if (!lowerRegion(A.Region, AF, AB, Params, SlotTypes,
+                       /*IsTopLevel=*/false))
+        return false;
+      OutName = AF.QualifiedName;
+      OutModule.Functions.push_back(std::move(AF));
+      return true;
+    }
+
+    // Exit arm: interface params = the branch union; body is the edge action.
+    for (size_t Ix = 0; Ix < LB->LiveIns.size(); ++Ix) {
+      std::uint32_t NodeId = AB.AddNode(NetNodeKind::Argument, LiveInTypes[Ix],
+                                        FuncLoc);
+      AB.ValueToNode[LB->LiveIns[Ix]] = NodeId;
+      AF.ParamTypes.push_back(LiveInTypes[Ix]);
+    }
+    AB.assignOutputWires();
+    AB.refreshValueToWire();
+    NetSourceLoc Loc = FuncLoc;
+    if (LB->Header->getTerminator()->getDebugLoc()) {
+      Loc.Line = LB->Header->getTerminator()->getDebugLoc().getLine();
+      Loc.Column = LB->Header->getTerminator()->getDebugLoc().getCol();
+    }
+    std::vector<std::uint32_t> RetWires;
+    if (A.K == StructLoopBranch::Arm::Kind::BackEdge) {
+      // Recursive call: next state (phi inputs for this edge) + live-ins.
+      std::vector<std::uint32_t> ArgWires;
+      for (PHINode *P : Ctx->StatePhis) {
+        std::uint32_t W =
+            wireFor(AB, P->getIncomingValueForBlock(LB->Header), Loc);
+        if (W == UINT32_MAX)
+          return false;
+        ArgWires.push_back(W);
+      }
+      for (Value *V : Ctx->LiveIns) {
+        std::uint32_t W = wireFor(AB, V, Loc);
+        if (W == UINT32_MAX)
+          return false;
+        ArgWires.push_back(W);
+      }
+      std::uint32_t CallId =
+          addLoopCallNode(AB, Ctx->Name, ArgWires, SlotTypes, Loc, RetWires);
+      if (CallId == UINT32_MAX)
+        return reject("internal error: recursive loop Call node missing",
+                      Loc);
+    } else {
+      // Exit edge: return the slot values flowing out along this edge.
+      for (auto &Slot : Ctx->Slots) {
+        auto It = Slot.EdgeValues.find(LB->Header);
+        if (It == Slot.EdgeValues.end())
+          return reject("internal error: no slot value for loop exit edge",
+                        Loc);
+        std::uint32_t W = wireFor(AB, It->second, Loc);
+        if (W == UINT32_MAX)
+          return false;
+        RetWires.push_back(W);
+      }
+    }
+    // IO portals for arms of an IO-bearing loop branch: back-edge arms mark
+    // themselves through the recursive Call edge (call-graph propagation);
+    // exit arms are pure and get pass-through portal markers so both arms
+    // carry identical HasIO markings (VER-134).
+    if (LB->IOBranch &&
+        A.K == StructLoopBranch::Arm::Kind::ExitEdge) {
+      std::uint32_t StartId =
+          AB.AddNode(NetNodeKind::IOStart, NetType::effectToken(), FuncLoc);
+      AB.assignOutputWires();
+      auto It = AB.NodeToOutputWire.find(StartId);
+      if (It == AB.NodeToOutputWire.end())
+        return reject("internal error: exit-arm io_start marker wire missing",
+                      FuncLoc);
+      std::uint32_t FinishId =
+          AB.AddNode(NetNodeKind::IOFinish, NetType::effectToken(), FuncLoc);
+      attachInput(AB, FinishId, It->second);
+    }
+    std::uint32_t RetId =
+        AB.AddNode(NetNodeKind::Return, NetType::boolean(), FuncLoc);
+    for (std::uint32_t W : RetWires)
+      attachInput(AB, RetId, W);
+    AF.ReturnTypes = SlotTypes;
+    if (AB.LegalizationFailed)
+      return false;
+    if (!AB.finalizeLinearity())
+      return false;
+    OutName = AF.QualifiedName;
+    OutModule.Functions.push_back(std::move(AF));
+    return true;
+  }
+
+  /// Lowers a loop branch into the enclosing region's net: condition wire,
+  /// union live-in wires, arm sub-nets, and the Branch node with slot-typed
+  /// output wires.
+  bool lowerLoopBranch(StructLoopBranch *LB, NetFuncBuilder &B) {
+    BasicBlock *H = LB->Header;
+    auto *BI = cast<CondBrInst>(H->getTerminator());
+    NetSourceLoc Loc = B.locFor(*BI);
+
+    std::uint32_t CondWire = wireFor(B, BI->getCondition(), Loc);
+    if (CondWire == UINT32_MAX)
+      return false;
+    if (wireTypeOf(B, CondWire).kind() != NetTypeKind::Bool)
+      return rejectAt("branch condition wire is not bool (VER-133)", *BI);
+
+    std::vector<std::uint32_t> LiveInWires;
+    std::vector<NetType> LiveInTypes;
+    for (Value *V : LB->LiveIns) {
+      std::uint32_t W = wireFor(B, V, Loc);
+      if (W == UINT32_MAX)
+        return false;
+      LiveInWires.push_back(W);
+      LiveInTypes.push_back(wireTypeOf(B, W));
+    }
+    std::vector<NetType> SlotTypes;
+    for (auto &Slot : LB->Loop->Slots)
+      SlotTypes.push_back(Slot.Type);
+
+    // Arm sub-nets (SubNets order [else, then] = Arms[0], Arms[1]).
+    std::string ArmName[2];
+    for (size_t Ix = 0; Ix < 2; ++Ix)
+      if (!buildLoopBranchArm(LB, Ix, LiveInTypes, SlotTypes, ArmName[Ix]))
+        return false;
+
+    NetType BranchTy = SlotTypes.empty() ? NetType::boolean() : SlotTypes[0];
+    std::uint32_t NodeId = B.AddNode(NetNodeKind::Branch, BranchTy, Loc);
+    attachInput(B, NodeId, CondWire);
+    for (std::uint32_t W : LiveInWires)
+      attachInput(B, NodeId, W);
+    if (NodeId >= B.Out.Nodes.size())
+      return reject("internal error: loop Branch node missing", Loc);
+    B.Out.Nodes[NodeId].SubNets = {ArmName[0], ArmName[1]};
+    for (size_t Ix = 0; Ix < SlotTypes.size(); ++Ix) {
+      std::uint32_t Wid = B.NextWireId++;
+      NetWire W;
+      W.Id = Wid;
+      W.Type = SlotTypes[Ix];
+      W.Producer = {NodeId, static_cast<std::uint32_t>(Ix)};
+      W.Consumer = {UINT32_MAX, UINT32_MAX};
+      B.Out.Wires.push_back(std::move(W));
+      B.Out.Nodes[NodeId].OutputWires.push_back(Wid);
+      LB->OutputWires.push_back(Wid);
+    }
+    return true;
+  }
+
   /// Lowers one discovered region into NF (S2-S4). Params are the
   /// interface values with their NetTypes (function arguments for the top
   /// level — lowered with side-table signedness refinement — or live-ins
@@ -3629,12 +4840,19 @@ private:
                    const std::vector<std::pair<Value *, NetType>> &Params,
                    const std::vector<NetType> &ReturnSlotTypes,
                    bool IsTopLevel) {
-    // io_start marker for threaded arms needing an IO anchor (own IO ops,
-    // own io_finish call, or asymmetric promotion). ChildIO regions never
-    // anchor (their own io calls are dropped and their ops rejected).
+    // io_start marker for threaded regions needing an IO anchor (own IO
+    // ops, own io_finish call, or asymmetric promotion). Discovery-time
+    // drop mirror: own io_start/io_finish calls are dropped only when all
+    // IO is inside the arms (no own IO ops). A KEPT own io_start call
+    // (mixed region) is itself the anchor — no marker node then (the
+    // emitter allows at most one io_start node per net). Arms never keep
+    // an own io_start (rejected at discovery).
     std::uint32_t CurIOWire = UINT32_MAX;
+    const bool DropOwnIOCalls =
+        R->ThreadedIO && R->HasChildIODiamond && !R->HasOwnIOOps;
+    const bool KeepOwnIOStart = R->HasOwnIOStart && !DropOwnIOCalls;
     const bool NeedAnchor =
-        R->ThreadedIO && !R->HasChildIODiamond &&
+        R->ThreadedIO && !DropOwnIOCalls && !KeepOwnIOStart &&
         (R->HasOwnIOOps || R->HasOwnIOFinish || R->PromotedPure);
     if (NeedAnchor) {
       std::uint32_t NodeId =
@@ -3661,12 +4879,57 @@ private:
     B.assignOutputWires();
     B.refreshValueToWire();
 
-    // Own-block chain walk (S2/S4 per block; S3 at diamond headers).
+    // Own-block chain walk (S2/S4 per block; S3 at diamond headers, loop
+    // calls at loop headers, loop branches at loop-branch headers).
     for (auto &It : R->Chain) {
+      if (It.L) {
+        // Loop item: the whole loop lowers to a recursive sub-net plus one
+        // Call here; the header block itself is NOT lowered in this region.
+        if (!lowerLoopCall(It.L, B))
+          return false;
+        continue;
+      }
       if (!lowerOwnBlock(It.BB, B, R, CurIOWire))
         return false;
       if (It.D && !lowerDiamond(It.D, B))
         return false;
+      if (It.LB && !lowerLoopBranch(It.LB, B))
+        return false;
+    }
+
+    // Loop-back regions emit their recursive Call HERE — before the
+    // io_finish portal marker — so the emitter processes the call while the
+    // IO context is still open (the marker then closes the post-call
+    // context via the IO-continuation redirect).
+    std::vector<std::uint32_t> LoopBackRetWires;
+    if (R->End == StructRegion::EndKind::LoopBack) {
+      StructLoop *Ctx = R->LoopCtx;
+      NetSourceLoc Loc = B.locFor(*R->EndBlock->getTerminator());
+      std::vector<NetType> SlotTypes;
+      for (auto &Slot : Ctx->Slots)
+        SlotTypes.push_back(Slot.Type);
+      std::vector<std::uint32_t> ArgWires;
+      for (PHINode *P : Ctx->StatePhis) {
+        Value *V = P->getIncomingValueForBlock(R->EndBlock);
+        if (!V)
+          return reject("internal error: loop-carried phi input missing for "
+                        "back edge",
+                        Loc);
+        std::uint32_t W = wireFor(B, V, Loc);
+        if (W == UINT32_MAX)
+          return false;
+        ArgWires.push_back(W);
+      }
+      for (Value *V : Ctx->LiveIns) {
+        std::uint32_t W = wireFor(B, V, Loc);
+        if (W == UINT32_MAX)
+          return false;
+        ArgWires.push_back(W);
+      }
+      if (addLoopCallNode(B, Ctx->Name, ArgWires, SlotTypes, Loc,
+                          LoopBackRetWires) == UINT32_MAX)
+        return reject("internal error: recursive loop Call node missing",
+                      Loc);
     }
 
     // io_finish marker closing the portal (threaded arms with an anchor
@@ -3716,6 +4979,66 @@ private:
           B.AddNode(NetNodeKind::Return, NetType::boolean(), FuncLoc);
       for (std::uint32_t W : R->EndDiamond->OutputWires)
         attachInput(B, NodeId, W);
+      if (!IsTopLevel)
+        NF.ReturnTypes = ReturnSlotTypes;
+      break;
+    }
+    case StructRegion::EndKind::LoopBack: {
+      // The recursive Call (emitted above) returns the final live-out
+      // values from the deeper iterations; the region returns them.
+      std::uint32_t NodeId =
+          B.AddNode(NetNodeKind::Return, NetType::boolean(), FuncLoc);
+      for (std::uint32_t W : LoopBackRetWires)
+        attachInput(B, NodeId, W);
+      if (!IsTopLevel)
+        NF.ReturnTypes = ReturnSlotTypes;
+      break;
+    }
+    case StructRegion::EndKind::LoopExit: {
+      // Return the live-out slot values flowing out along this exit edge.
+      StructLoop *Ctx = R->LoopCtx;
+      NetSourceLoc Loc = B.locFor(*R->EndBlock->getTerminator());
+      std::uint32_t NodeId =
+          B.AddNode(NetNodeKind::Return, NetType::boolean(), FuncLoc);
+      for (auto &Slot : Ctx->Slots) {
+        auto It = Slot.EdgeValues.find(R->EndBlock);
+        if (It == Slot.EdgeValues.end())
+          return reject("internal error: no slot value for loop exit edge",
+                        Loc);
+        std::uint32_t W = wireFor(B, It->second, Loc);
+        if (W == UINT32_MAX)
+          return false;
+        attachInput(B, NodeId, W);
+      }
+      if (!IsTopLevel)
+        NF.ReturnTypes = ReturnSlotTypes;
+      break;
+    }
+    case StructRegion::EndKind::LoopBranch: {
+      // The terminating loop branch's Branch outputs are the region's
+      // returns (slot-typed live-out values).
+      std::uint32_t NodeId =
+          B.AddNode(NetNodeKind::Return, NetType::boolean(), FuncLoc);
+      for (std::uint32_t W : R->EndLoopBranch->OutputWires)
+        attachInput(B, NodeId, W);
+      if (!IsTopLevel)
+        NF.ReturnTypes = ReturnSlotTypes;
+      break;
+    }
+    case StructRegion::EndKind::Loop: {
+      // The region ends at a loop whose exit block is this region's Exit:
+      // the merge phis read the loop Call's output wires.
+      StructLoop *SL = R->EndLoop;
+      std::uint32_t NodeId =
+          B.AddNode(NetNodeKind::Return, NetType::boolean(), FuncLoc);
+      for (PHINode *P : R->ReturnPhis) {
+        auto It = SL->ExitPhiSlot.find(P);
+        if (It == SL->ExitPhiSlot.end())
+          return reject("internal error: region return phi is not a loop "
+                        "exit slot",
+                        FuncLoc);
+        attachInput(B, NodeId, SL->CallOutputWires[It->second]);
+      }
       if (!IsTopLevel)
         NF.ReturnTypes = ReturnSlotTypes;
       break;
@@ -3797,9 +5120,244 @@ void finalizeArmIOMarking(NetModule &Mod,
       Fn.HasIO = Expected[Fn.QualifiedName];
 }
 
+//===----------------------------------------------------------------------===//
+// Step 5a: SwitchChainLowering — multi-way switch -> chained binary branches
+// (Stage B Core 2 Inc 3 Step 2.3)
+//===----------------------------------------------------------------------===//
+
+namespace {
+
+/// Lowers one SwitchInst to an equivalent chain of binary conditional
+/// branches:
+///
+///   switch (c) { case v1: A1; ... case vN: AN; default: D }
+///     ≡
+///   if (c == v1) A1 else if (c == v2) A2 ... else if (c == vN) AN else D
+///
+/// DESIGN CHOICE (documented per task): CHAINED BINARY BRANCHES rather
+/// than an N+1-arm multi-way net node. The NetIR Branch node is binary
+/// (two arm sub-nets; LOOM-VER-131 fixes its arity to condition + arm
+/// params/returns), so a native N+1-arm switch node would require a new
+/// NetNodeKind, new verifier rules, and new emitter support. The chain
+/// reuses the existing S1-S4 diamond structuring UNCHANGED — an else-if
+/// chain is exactly a nested diamond chain — so case arms (including
+/// IO-bearing arms, guarded/lazy evaluation, and phi merges at the
+/// common merge block) lower through the same machinery as if/else
+/// diamonds. Cost: N icmp+CondBr pairs and O(N) nesting depth for N
+/// cases; acceptable for the curated subset. No new NetIR node shapes
+/// are introduced, so no new verifier arity rules are needed.
+///
+/// KNOWN LIMITATION (Watchdog Core 2 Inc 3 Finding 2): this composition
+/// holds for switch inside DIAMOND regions (including a switch in a
+/// diamond arm) but NOT inside LOOP bodies — a SwitchInst in a loop body
+/// clean-rejects (LOOM-MID-079). The loop-context region walk requires
+/// the post-dominator merge to be inside the region and lacks the
+/// non-loop path's `|| Merged == Exit` escape, so the else-if chain
+/// tail's inner comparisons (whose merge sits at the arm region's exit
+/// block) are misclassified as loop branches and rejected at the
+/// phi/merge checks. Switch-in-loop is not yet supported; do not claim
+/// otherwise.
+///
+/// The rewrite runs at the top of runLinearizeSSA: every contract and
+/// analysis step (AllowedIRCheck, single-IO-root, IO-effect analysis,
+/// RefToWirePair) has already validated the ORIGINAL IR, and the
+/// FunctionStructurer builds fresh DominatorTree/PostDominatorTree/
+/// LoopInfo after the rewrite, so no stale analysis is possible.
+///
+/// Conservative bail-out (returns false, leaves the switch untouched so
+/// it clean-rejects downstream exactly as before, LOOM-MID-079):
+///   - condition type outside the approved i1/i8/i16/i32 subset;
+///   - a case whose destination is the default block (the chain would
+///     emit a duplicate-successor branch — a degenerate shape);
+///   - a self-referential successor (degenerate N-3 shape);
+///   - ambiguous phi edge attribution at a direct successor: the number
+///     of phi entries incoming from the switch block differs from the
+///     switch's edge count to that successor, or those entries carry
+///     different values (with duplicate edges the entry-to-edge
+///     attribution is not recoverable).
+bool lowerOneSwitch(SwitchInst &SI) {
+  BasicBlock *BB = SI.getParent();
+  Function *F = BB->getParent();
+  LLVMContext &Ctx = F->getContext();
+  Value *Cond = SI.getCondition();
+  Type *CondTy = Cond->getType();
+  if (!CondTy->isIntegerTy())
+    return false;
+  const unsigned W = CondTy->getIntegerBitWidth();
+  if (W != 1 && W != 8 && W != 16 && W != 32)
+    return false;
+
+  // Snapshot the case list up front (value + destination per case).
+  // NOTE: SwitchInst::getSuccessor(0) is the DEFAULT destination (cases
+  // are successors 1..N), so all case access goes through this snapshot
+  // taken via the case iterators — never through getSuccessor indexing.
+  struct CaseInfo {
+    ConstantInt *Value;
+    BasicBlock *Dest;
+  };
+  std::vector<CaseInfo> Cases;
+  for (auto It = SI.case_begin(), End = SI.case_end(); It != End; ++It)
+    Cases.push_back({It->getCaseValue(), It->getCaseSuccessor()});
+  const unsigned N = static_cast<unsigned>(Cases.size());
+  BasicBlock *Default = SI.getDefaultDest();
+
+  // Unique successors in deterministic order (case order, then default)
+  // with their original edge multiplicities from BB.
+  std::vector<BasicBlock *> Succs;
+  std::vector<unsigned> EdgeCount;
+  auto NoteSucc = [&](BasicBlock *S) {
+    auto It = std::find(Succs.begin(), Succs.end(), S);
+    if (It == Succs.end()) {
+      Succs.push_back(S);
+      EdgeCount.push_back(1);
+    } else {
+      ++EdgeCount[It - Succs.begin()];
+    }
+  };
+  for (const CaseInfo &C : Cases)
+    NoteSucc(C.Dest);
+  NoteSucc(Default);
+
+  // Validation pass (no mutation yet): self-edges, default-sharing cases,
+  // and phi attribution.
+  for (const CaseInfo &C : Cases)
+    if (C.Dest == Default)
+      return false; // case shares the default target: the chain would
+                    // emit a duplicate-successor branch (degenerate
+                    // shape); leave the switch for the existing
+                    // clean-reject path
+  for (size_t S = 0; S < Succs.size(); ++S) {
+    if (Succs[S] == BB)
+      return false; // self-referential switch: degenerate, clean-reject
+    for (PHINode &P : Succs[S]->phis()) {
+      unsigned FromBB = 0;
+      Value *V = nullptr;
+      bool SameValue = true;
+      for (unsigned I = 0; I < P.getNumIncomingValues(); ++I) {
+        if (P.getIncomingBlock(I) != BB)
+          continue;
+        ++FromBB;
+        if (!V)
+          V = P.getIncomingValue(I);
+        else if (P.getIncomingValue(I) != V)
+          SameValue = false;
+      }
+      if (!FromBB)
+        continue;
+      if (!SameValue || FromBB != EdgeCount[S])
+        return false; // ambiguous edge attribution: clean-reject instead
+    }
+  }
+
+  // Mutation pass. New else-blocks else_1..else_{N-1} (appended in
+  // deterministic order); the comparison for case i lives in BB (i==1)
+  // or else_{i-1} (i>=2); the default edge leaves the last chain block
+  // (BB itself when N<=1).
+  std::vector<BasicBlock *> ElseBlocks;
+  for (unsigned I = 1; I < N; ++I)
+    ElseBlocks.push_back(BasicBlock::Create(Ctx, "sw.else", F));
+  auto CaseSrc = [&](unsigned I) -> BasicBlock * {
+    return (I == 0) ? BB : ElseBlocks[I - 1];
+  };
+  BasicBlock *DefaultSrc = (N <= 1) ? BB : ElseBlocks[N - 2];
+
+  // Precompute the phi-repair plan (successor -> new source blocks, in
+  // edge order) BEFORE erasing the switch: the repair pass runs after
+  // eraseFromParent and must not touch SI again.
+  std::vector<std::vector<BasicBlock *>> SuccSrcs(Succs.size());
+  for (size_t S = 0; S < Succs.size(); ++S) {
+    for (unsigned I = 0; I < N; ++I)
+      if (Cases[I].Dest == Succs[S])
+        SuccSrcs[S].push_back(CaseSrc(I));
+    if (Default == Succs[S])
+      SuccSrcs[S].push_back(DefaultSrc);
+  }
+  // Also snapshot each successor's phi values incoming from BB (the
+  // repair rewrites them after the terminator is gone).
+  struct PhiFix {
+    PHINode *P;
+    Value *V;
+    size_t SuccIx;
+  };
+  std::vector<PhiFix> Fixes;
+  for (size_t S = 0; S < Succs.size(); ++S)
+    for (PHINode &P : Succs[S]->phis()) {
+      Value *V = nullptr;
+      for (unsigned I = 0; I < P.getNumIncomingValues(); ++I)
+        if (P.getIncomingBlock(I) == BB) {
+          V = P.getIncomingValue(I);
+          break;
+        }
+      if (V)
+        Fixes.push_back({&P, V, S});
+    }
+
+  IRBuilder<> B(Ctx);
+  B.SetCurrentDebugLocation(SI.getDebugLoc());
+  if (N == 0) {
+    // Degenerate default-only switch: a plain unconditional branch.
+    B.SetInsertPoint(&SI);
+    B.CreateBr(Default);
+    SI.eraseFromParent();
+    return true;
+  }
+  for (unsigned I = 0; I < N; ++I) {
+    BasicBlock *Cur = CaseSrc(I);
+    BasicBlock *FalseDest = (I + 1 < N) ? ElseBlocks[I] : Default;
+    if (I == 0)
+      B.SetInsertPoint(&SI); // before the old terminator
+    else
+      B.SetInsertPoint(Cur); // fresh empty block: append
+    Value *Cmp = B.CreateICmpEQ(Cond, Cases[I].Value, "sw.cmp");
+    B.CreateCondBr(Cmp, Cases[I].Dest, FalseDest);
+  }
+  SI.eraseFromParent();
+
+  // Phi repair: redistribute entries that were incoming from the switch
+  // block to the new source blocks (one per rewritten edge, in edge
+  // order). Entries for other predecessors are untouched.
+  for (const PhiFix &Fix : Fixes) {
+    PHINode *P = Fix.P;
+    for (unsigned I = P->getNumIncomingValues(); I > 0; --I)
+      if (P->getIncomingBlock(I - 1) == BB)
+        P->removeIncomingValue(I - 1, /*DeleteIfDead=*/false);
+    for (BasicBlock *Src : SuccSrcs[Fix.SuccIx])
+      P->addIncoming(Fix.V, Src);
+  }
+  return true;
+}
+
+/// Rewrites every lowerable SwitchInst in the module to a binary-branch
+/// chain (see lowerOneSwitch). Functions outside the lowering set
+/// (declarations, LLVM intrinsics, approved io_* opaque intrinsics and
+/// Loom public-header bodies) are skipped exactly as in runLinearizeSSA.
+void lowerSwitchChains(Module &M) {
+  for (Function &F : M) {
+    if (F.isDeclaration() || F.getName().starts_with("llvm."))
+      continue;
+    if (isIOIntrinsicName(F.getName()) || isInLoomPublicHeader(F))
+      continue;
+    std::vector<SwitchInst *> Switches;
+    for (BasicBlock &BB : F)
+      if (auto *SI = dyn_cast<SwitchInst>(BB.getTerminator()))
+        Switches.push_back(SI);
+    for (SwitchInst *SI : Switches)
+      lowerOneSwitch(*SI);
+  }
+}
+
+} // namespace
+
 void runLinearizeSSA(Module &M, const loom::metadata::SideTable &ST,
                      const std::map<std::string, bool> &IOMarking,
                      MiddleEndResult &Result) {
+  // Step 5a: lower multi-way switches to chained binary branches before
+  // any lowering dispatch (Stage B Core 2 Inc 3 Step 2.3). All contract
+  // and analysis steps above validated the original IR; the structurer
+  // builds fresh dominator/post-dominator/loop analyses after this
+  // rewrite. Switches that do not fit the approved subset are left
+  // untouched and clean-reject downstream exactly as before.
+  lowerSwitchChains(M);
   std::set<std::string> ArmNames;
   for (Function &F : M) {
     if (F.isDeclaration() || F.getName().starts_with("llvm."))
