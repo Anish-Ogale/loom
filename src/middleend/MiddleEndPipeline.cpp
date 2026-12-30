@@ -13,6 +13,7 @@
 #include "AllowedIRContract.h"
 #include "CuratedPipeline.h"
 #include "NetIR.h"
+#include "RefToWirePair.h"
 
 #include "metadata/SideTable.h"
 
@@ -82,6 +83,17 @@ static bool isIOIntrinsicName(llvm::StringRef Name) {
       return true;
   return false;
 }
+
+/// Stage B Core 3 (2026-12-29): pointer-typed LLVM values that are part of
+/// a side-table-declared reference interface and are therefore exempt from
+/// AllowedIRCheck's raw-pointer rejection (LOOM-MID-011/021). Populated by
+/// computeRefInterfacePointers() after curated cleanup and before
+/// runAllowedIRCheck; consumed by checkInstruction and the runAllowedIRCheck
+/// argument loop; cleared after runRefToWirePairTransform completes.
+/// (Architecture §5.2: "the pointer rejection in this check must be scoped
+/// together with RefToWirePair so that approved reference parameters survive
+/// to it.")
+static std::set<const llvm::Value *> g_RefInterfacePointers;
 
 /// Returns true if the function's debug info places it in the CANONICAL Loom
 /// public-header directory (<LOOM_INCLUDE_DIR>/inet/). These are approved
@@ -468,8 +480,11 @@ bool checkInstruction(Instruction &I, MiddleEndResult &Result) {
     return false;
   }
 
-  // Reject all pointer-typed values (AIR-MEM-004).
-  if (I.getType()->isPointerTy()) {
+  // Reject all pointer-typed values (AIR-MEM-004). Stage B Core 3: values
+  // in g_RefInterfacePointers are part of a side-table-declared reference
+  // interface and are exempt — RefToWirePair (Step 4) transforms them.
+  if (I.getType()->isPointerTy() &&
+      !g_RefInterfacePointers.count(&I)) {
     Diag.Code = "LOOM-MID-021";
     Diag.Message = "pointer-typed SSA value in post-cleanup IR (AIR-MEM-004)";
     Result.Diags.push_back(std::move(Diag));
@@ -563,14 +578,17 @@ bool checkInstruction(Instruction &I, MiddleEndResult &Result) {
     }
   }
 
-  // Check operand types are in the allowed subset.
-  NetType T;
-  MiddleEndDiagnostic TypeDiag;
-  if (!I.getType()->isVoidTy() &&
-      !llvmTypeToNetType(I.getType(), T, TypeDiag)) {
-    TypeDiag.Loc = Diag.Loc;
-    Result.Diags.push_back(std::move(TypeDiag));
-    return false;
+  // Check operand types are in the allowed subset. Stage B Core 3: skip
+  // for exempt reference-interface pointers (g_RefInterfacePointers).
+  if (!g_RefInterfacePointers.count(&I)) {
+    NetType T;
+    MiddleEndDiagnostic TypeDiag;
+    if (!I.getType()->isVoidTy() &&
+        !llvmTypeToNetType(I.getType(), T, TypeDiag)) {
+      TypeDiag.Loc = Diag.Loc;
+      Result.Diags.push_back(std::move(TypeDiag));
+      return false;
+    }
   }
 
   return true;
@@ -631,6 +649,11 @@ void runAllowedIRCheck(Module &M, MiddleEndResult &Result) {
 
     // Check function signature types.
     for (Argument &Arg : F.args()) {
+      // Stage B Core 3: skip the type check for side-table-declared
+      // reference params (exempt from pointer rejection; RefToWirePair
+      // transforms them at Step 4).
+      if (g_RefInterfacePointers.count(&Arg))
+        continue;
       NetType T;
       MiddleEndDiagnostic D;
       if (!llvmTypeToNetType(Arg.getType(), T, D)) {
@@ -1295,6 +1318,28 @@ bool mapCmpOp(CmpInst::Predicate Pred, bool IsSigned, NetTypeKind TypeKind,
   }
 }
 
+/// Stage B Core 3 (RefToWirePair): returns true if the type is a flat
+/// literal struct of scalar fields — the multi-value return shape produced
+/// by the RefToWirePair LLVM IR transformation (original return type +
+/// one field per exclusive T& out value). These structs are lowered to
+/// multiple NetIR return wires / Call output wires, not to aggregate
+/// nodes.
+static bool isRTWPReturnStruct(Type *Ty) {
+  auto *ST = dyn_cast<StructType>(Ty);
+  if (!ST || ST->isOpaque() || ST->isPacked())
+    return false;
+  if (ST->getNumElements() == 0)
+    return false;
+  for (unsigned Ix = 0; Ix < ST->getNumElements(); ++Ix) {
+    Type *El = ST->getElementType(Ix);
+    if (!El->isIntegerTy() && !El->isFloatTy() && !El->isDoubleTy())
+      return false;
+    if (El->isIntegerTy() && El->getIntegerBitWidth() > 32)
+      return false;
+  }
+  return true;
+}
+
 /// Shared lowering machinery for one NetFunction under construction.
 ///
 /// Stage B Core 2 Inc 2 refactor: the state and method bodies here are
@@ -1320,6 +1365,15 @@ struct NetFuncBuilder {
   /// nodes are lowered by the region structurer (Branch nodes, live-out
   /// wiring), not by the flat instruction mapping.
   bool StructuringMode = false;
+  /// Stage B Core 3 (RefToWirePair): Call node id -> struct field types
+  /// for calls whose callee returns a RefToWirePair multi-value struct
+  /// (flat scalar fields: original return + exclusive-ref out values).
+  std::map<std::uint32_t, std::vector<NetType>> CallStructFieldTypes;
+  /// Stage B Core 3: ExtractValueInst -> (call node id, field index).
+  /// ExtractValue instructions carry no node of their own; GetWireFor
+  /// resolves them to the producing Call node's output wire at the field
+  /// index.
+  std::map<Value *, std::pair<std::uint32_t, std::uint32_t>> ExtractValueMap;
 
   NetFuncBuilder(NetFunction &O, MiddleEndResult &R, const NetSourceLoc &L)
       : Out(O), Result(R), FuncLoc(L) {}
@@ -1379,9 +1433,45 @@ struct NetFuncBuilder {
 
     NetSourceLoc Loc = locFor(I);
 
+    // Stage B Core 3 (RefToWirePair): handle multi-value return shapes.
+    // ExtractValueInst and InsertValueInst carry no net nodes of their own:
+    // extractvalue resolves to the producing Call node's output wire at the
+    // field index (GetWireFor); insertvalue chains are traced through at
+    // ReturnInst lowering to wire individual fields.
+    if (auto *EVI = dyn_cast<ExtractValueInst>(&I)) {
+      Value *Agg = EVI->getAggregateOperand();
+      auto *CI = dyn_cast<CallInst>(Agg);
+      if (!CI) {
+        MiddleEndDiagnostic Err;
+        Err.Code = "LOOM-MID-069"; // F1 fix: distinct from MID-067 (aliased refs)
+        Err.Message = "extractvalue on non-call aggregate (only "
+                      "RefToWirePair call-result extraction is supported)";
+        Err.Loc = Loc;
+        Result.Diags.push_back(std::move(Err));
+        return NodeResult::Rejected;
+      }
+      // Defer resolution to GetWireFor (the Call node may not exist yet).
+      // Record the source call + field index; phaseANode for the CallInst
+      // records the struct field types.
+      ExtractValueMap[&I] = {UINT32_MAX, EVI->getIndices()[0]};
+      ValueToNode[&I] = UINT32_MAX; // marker: resolved via ExtractValueMap
+      return NodeResult::Created;
+    }
+    if (isa<InsertValueInst>(&I)) {
+      // No node; traced through at ReturnInst lowering.
+      return NodeResult::Skipped;
+    }
+
     NetType T;
     MiddleEndDiagnostic D;
-    if (!llvmTypeToNetType(I.getType(), T, D)) {
+    // Stage B Core 3: CallInst with a RefToWirePair struct return type —
+    // the type check is deferred; field types are recorded below.
+    bool IsRTWPReturnCall = false;
+    if (auto *CI = dyn_cast<CallInst>(&I)) {
+      if (isRTWPReturnStruct(CI->getType()))
+        IsRTWPReturnCall = true;
+    }
+    if (!IsRTWPReturnCall && !llvmTypeToNetType(I.getType(), T, D)) {
       D.Loc = Loc;
       Result.Diags.push_back(std::move(D));
       return NodeResult::Rejected;
@@ -1548,6 +1638,25 @@ struct NetFuncBuilder {
       } else {
         N.Kind = NetNodeKind::Call;
         N.CalleeName = CN.str();
+        // Stage B Core 3 (RefToWirePair): struct-returning call — record
+        // the field types for multi-output wire assignment and use the
+        // first field type as the node's placeholder type.
+        if (isRTWPReturnStruct(CI->getType())) {
+          auto *ST = cast<StructType>(CI->getType());
+          std::vector<NetType> FieldTypes;
+          for (unsigned Ix = 0; Ix < ST->getNumElements(); ++Ix) {
+            NetType FT;
+            MiddleEndDiagnostic FD;
+            if (!llvmTypeToNetType(ST->getElementType(Ix), FT, FD)) {
+              FD.Loc = Loc;
+              Result.Diags.push_back(std::move(FD));
+              return NodeResult::Rejected;
+            }
+            FieldTypes.push_back(FT);
+          }
+          N.Type = FieldTypes[0];
+          CallStructFieldTypes[N.Id] = std::move(FieldTypes);
+        }
         // Void calls carry no result value: record so Phase B assigns no
         // placeholder output wire (the emitter rejects placeholder wires;
         // Phase 2B fix for the Phase 2A void-call artifact).
@@ -1639,6 +1748,25 @@ struct NetFuncBuilder {
           !VoidCallNodes.count(N.Id);
       if (!ProducesValue)
         continue;
+      // Stage B Core 3 (RefToWirePair): struct-returning Call nodes get
+      // one output wire per struct field (original return + ref out
+      // values), matching the callee's multi-value ReturnTypes.
+      auto StructIt = CallStructFieldTypes.find(N.Id);
+      if (StructIt != CallStructFieldTypes.end() &&
+          N.Kind == NetNodeKind::Call) {
+        for (std::size_t Ix = 0; Ix < StructIt->second.size(); ++Ix) {
+          std::uint32_t Wid = NextWireId++;
+          N.OutputWires.push_back(Wid);
+          NetWire W;
+          W.Id = Wid;
+          W.Type = StructIt->second[Ix];
+          W.Producer = {N.Id, static_cast<std::uint32_t>(Ix)};
+          W.Consumer = {UINT32_MAX, UINT32_MAX};
+          Out.Wires.push_back(std::move(W));
+        }
+        NodeToOutputWire[N.Id] = N.OutputWires[0];
+        continue;
+      }
       std::uint32_t Wid = NextWireId++;
       N.OutputWires.push_back(Wid);
       NodeToOutputWire[N.Id] = Wid;
@@ -1912,6 +2040,33 @@ struct NetFuncBuilder {
     auto It = ValueToWire.find(V);
     if (It != ValueToWire.end())
       return It->second;
+    // Stage B Core 3 (RefToWirePair): ExtractValueInst resolves to the
+    // producing Call node's output wire at the field index.
+    if (auto *EVI = dyn_cast<ExtractValueInst>(V)) {
+      auto MapIt = ExtractValueMap.find(V);
+      if (MapIt == ExtractValueMap.end())
+        return UINT32_MAX;
+      Value *Agg = EVI->getAggregateOperand();
+      auto NodeIt = ValueToNode.find(Agg);
+      if (NodeIt == ValueToNode.end() || NodeIt->second == UINT32_MAX)
+        return UINT32_MAX;
+      std::uint32_t CallNodeId = NodeIt->second;
+      // Ensure the Call node's output wires are assigned.
+      if (CallNodeId >= Out.Nodes.size())
+        return UINT32_MAX;
+      NetNode &CN = Out.Nodes[CallNodeId];
+      if (CN.OutputWires.empty())
+        assignOutputWires();
+      if (CallNodeId >= Out.Nodes.size())
+        return UINT32_MAX;
+      NetNode &CN2 = Out.Nodes[CallNodeId];
+      std::uint32_t FieldIdx = EVI->getIndices()[0];
+      if (FieldIdx >= CN2.OutputWires.size())
+        return UINT32_MAX;
+      std::uint32_t W = CN2.OutputWires[FieldIdx];
+      ValueToWire[V] = W;
+      return W;
+    }
     if (auto *C = dyn_cast<Constant>(V)) {
       NetType CT;
       MiddleEndDiagnostic CD;
@@ -2334,10 +2489,16 @@ struct NetFuncBuilder {
     // dangling wires at emission.
     if (isa<PHINode>(&I))
       return;
+    // Stage B Core 3 (RefToWirePair): ExtractValueInst/InsertValueInst
+    // carry no nodes; nothing to connect.
+    if (isa<ExtractValueInst>(&I) || isa<InsertValueInst>(&I))
+      return;
     auto It = ValueToNode.find(&I);
     std::uint32_t NodeId;
     if (It != ValueToNode.end()) {
       NodeId = It->second;
+      if (NodeId == UINT32_MAX)
+        return; // extractvalue marker; resolved via GetWireFor
     } else {
       // Deferred/skipped instruction (cast, narrow op, terminator in
       // structuring mode): no node, nothing to connect.
@@ -2348,6 +2509,45 @@ struct NetFuncBuilder {
     // Re-fetch by index after each mutation.
     if (NodeId >= Out.Nodes.size())
       return;
+
+    // Stage B Core 3 (RefToWirePair): ReturnInst with a struct operand
+    // (built by an insertvalue chain) — trace the chain and wire each
+    // field as a separate Return input.
+    if (auto *RI = dyn_cast<ReturnInst>(&I)) {
+      Value *RetVal = RI->getReturnValue();
+      if (RetVal && isRTWPReturnStruct(RetVal->getType())) {
+        // Collect field values by tracing the insertvalue chain.
+        std::vector<Value *> Fields;
+        Value *Cur = RetVal;
+        while (auto *IVI = dyn_cast<InsertValueInst>(Cur)) {
+          Fields.push_back(IVI->getInsertedValueOperand());
+          Cur = IVI->getAggregateOperand();
+        }
+        // Fields were collected in reverse order (last insert first);
+        // reverse to get field 0, 1, 2, ...
+        std::reverse(Fields.begin(), Fields.end());
+        for (Value *F : Fields) {
+          if (NodeId >= Out.Nodes.size())
+            break;
+          NetSourceLoc OperandLoc = Out.Nodes[NodeId].Loc;
+          std::uint32_t Wid = GetWireFor(F, OperandLoc);
+          if (Wid == UINT32_MAX)
+            continue;
+          if (NodeId >= Out.Nodes.size())
+            break;
+          std::uint32_t PortIdx =
+              static_cast<std::uint32_t>(Out.Nodes[NodeId].InputWires.size());
+          Out.Nodes[NodeId].InputWires.push_back(Wid);
+          for (NetWire &W : Out.Wires) {
+            if (W.Id == Wid && W.Consumer.NodeId == UINT32_MAX) {
+              W.Consumer = {Out.Nodes[NodeId].Id, PortIdx};
+              break;
+            }
+          }
+        }
+        return;
+      }
+    }
 
     for (Value *Operand : I.operands()) {
       // Skip the callee operand of call instructions.
@@ -5426,8 +5626,16 @@ MiddleEndResult runMiddleEndPipeline(llvm::Module &M,
   }
 
   // Step 2: Allowed IR contract check.
+  // Stage B Core 3: compute the set of pointer-typed values that belong to
+  // side-table-declared reference interfaces BEFORE the check, so the
+  // raw-pointer rejection (LOOM-MID-011/021) is scoped to exempt them
+  // (architecture §5.2 ordering reconciliation). RefToWirePair (Step 4)
+  // transforms them; the post-transform check fail-closed rejects any
+  // residual pointer.
+  g_RefInterfacePointers = computeRefInterfacePointers(M, ST);
   runAllowedIRCheck(M, Result);
   if (Result.hasErrors()) {
+    g_RefInterfacePointers.clear();
     Result.Success = false;
     return Result;
   }
@@ -5435,6 +5643,7 @@ MiddleEndResult runMiddleEndPipeline(llvm::Module &M,
   // Step 3: Dynamic single-IO-root check.
   runSingleIORootCheck(M, Result);
   if (Result.hasErrors()) {
+    g_RefInterfacePointers.clear(); // LOW-1 fix: clear on ALL error paths
     Result.Success = false;
     return Result;
   }
@@ -5447,12 +5656,25 @@ MiddleEndResult runMiddleEndPipeline(llvm::Module &M,
   std::map<std::string, bool> IOMarking;
   runIOEffectAnalysis(M, IOMarking);
 
-  // Step 4: RefToWirePair (metadata validation + wire-pair plan).
+  // Step 4: RefToWirePair (metadata validation + wire-pair plan, then the
+  // full IR-level transformation — Stage B Core 3, 2026-12-29).
   runRefToWirePair(M, ST, Result);
   if (Result.hasErrors()) {
+    g_RefInterfacePointers.clear();
     Result.Success = false;
     return Result;
   }
+  // Full IR-level T& -> (in,out) wire-pair transformation (architecture
+  // §5.3 steps 1-3). Rewrites surviving reference params to value params
+  // plus struct return fields, updates call sites, and promotes ref-passing
+  // allocas to SSA. Fail-closed: any residual pointer post-transform
+  // rejects (LOOM-MID-064).
+  if (!runRefToWirePairTransform(M, ST, Result)) {
+    g_RefInterfacePointers.clear();
+    Result.Success = false;
+    return Result;
+  }
+  g_RefInterfacePointers.clear();
 
   // Step 5: LinearizeSSA + Net IR construction.
   runLinearizeSSA(M, ST, IOMarking, Result);

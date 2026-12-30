@@ -1454,5 +1454,100 @@
         ]
       }
     ]
+  },
+  "ref_mutation.cpp": {
+    "entry_line": 18,
+    "argsets": [
+      {
+        "args_cpp": ["7"],
+        "args_ivy": ["7"]
+      },
+      {
+        "args_cpp": ["-3"],
+        "args_ivy": ["0xFFFFFFFD"]
+      },
+      {
+        "args_cpp": ["100"],
+        "args_ivy": ["100"]
+      }
+    ]
+  },
+  "ref_swap.cpp": {
+    "entry_line": 14,
+    "argsets": [
+      {
+        "args_cpp": ["3", "7"],
+        "args_ivy": ["3", "7"]
+      },
+      {
+        "args_cpp": ["-1", "42"],
+        "args_ivy": ["0xFFFFFFFF", "42"]
+      }
+    ]
+  },
+  "ref_const.cpp": {
+    "entry_line": 18,
+    "argsets": [
+      {
+        "args_cpp": ["5"],
+        "args_ivy": ["5"]
+      },
+      {
+        "args_cpp": ["-10"],
+        "args_ivy": ["0xFFFFFFF6"]
+      }
+    ]
+  },
+  "ref_writeonly.cpp": {
+    "entry_line": 22,
+    "argsets": [
+      {
+        "args_cpp": ["6", "7"],
+        "args_ivy": ["6", "7"]
+      },
+      {
+        "args_cpp": ["-4", "9"],
+        "args_ivy": ["0xFFFFFFFC", "9"]
+      }
+    ]
+  },
+  "ref_chain.cpp": {
+    "entry_line": 20,
+    "argsets": [
+      {
+        "args_cpp": ["10", "50", "1.5"],
+        "args_ivy": ["10", "50", "0x3FF8000000000000"]
+      },
+      {
+        "args_cpp": ["-5", "200", "2.25"],
+        "args_ivy": ["0xFFFFFFFB", "200", "0x4002000000000000"]
+      }
+    ]
+  },
+  "ref_storeload.cpp": {
+    "entry_line": 24,
+    "argsets": [
+      {
+        "args_cpp": ["7", "3"],
+        "args_ivy": ["7", "3"]
+      },
+      {
+        "args_cpp": ["-1", "100"],
+        "args_ivy": ["0xFFFFFFFF", "100"]
+      }
+    ]
+  },
+  "ref_constouts.cpp": {
+    "entry_line": 20,
+    "argsets": [
+      {
+        "args_cpp": ["7"],
+        "args_ivy": ["7"]
+      },
+      {
+        "args_cpp": ["-3"],
+        "args_ivy": ["0xFFFFFFFD"]
+      }
+    ]
   }
 }

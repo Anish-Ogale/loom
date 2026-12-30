@@ -151,6 +151,7 @@ target_compile_options(loom-middleend PRIVATE -fno-exceptions -fno-rtti)
 # consumes loom-side-table v1 records.
 add_library(loom-middleend-llvm STATIC
   ${CMAKE_SOURCE_DIR}/src/middleend/MiddleEndPipeline.cpp
+  ${CMAKE_SOURCE_DIR}/src/middleend/RefToWirePair.cpp
   ${CMAKE_SOURCE_DIR}/src/frontend/metadata/SideTable.cpp
 )
 target_include_directories(loom-middleend-llvm PUBLIC

@@ -1,6 +1,6 @@
 {
   "schema": "loom-phase2-expectations/v1",
-  "recorded": "2026-12-28 Stage A baseline (HEAD 5d9caa2, pre-Stage-A-fixes); io_guarded_arms.cpp updated Stage B Core 2 Inc 2 (S1-S4 if/else diamond structuring producer: IO arms, asymmetric promotion, phi merges now lower)",
+  "recorded": "2026-12-28 Stage A baseline (HEAD 5d9caa2, pre-Stage-A-fixes); io_guarded_arms.cpp updated Stage B Core 2 Inc 2 (S1-S4 if/else diamond structuring producer: IO arms, asymmetric promotion, phi merges now lower); references_exclusive.cpp + references_readonly.cpp updated Stage B Core 3 (full IR-level RefToWirePair: surviving T& -> (in,out) wire pairs, const T& -> read-only borrows with zero output wire)",
   "note": "Phase 2 pipeline steady state for tests/ir_lowering/*.cpp. All 29 files are Phase-1-positive (tests/ir_lowering/manifest.json): emit_ir must succeed for every file. 'pass' = full pipeline + verifier + determinism succeed. 'reject' = pipeline clean-rejects with a [LOOM-...] diagnostic (documented Phase 2B blockers); 'diag' is the expected first diagnostic code and must appear in stderr. Any deviation (new pass, new reject, changed code, crash, emit failure) fails the gate.",
   "tests": {
     "aggregates.cpp": {
@@ -66,12 +66,10 @@
       "diag": "LOOM-MID-021"
     },
     "references_exclusive.cpp": {
-      "expect": "reject",
-      "diag": "LOOM-MID-011"
+      "expect": "pass"
     },
     "references_readonly.cpp": {
-      "expect": "reject",
-      "diag": "LOOM-MID-011"
+      "expect": "pass"
     },
     "scalars_basic.cpp": {
       "expect": "pass"

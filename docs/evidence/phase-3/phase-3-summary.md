@@ -529,3 +529,99 @@ Base: user commit `27fc25c` (Core 2 Inc 2). Scope: close Inc 2 carry-overs (mult
 4. **Float-typed selects** clean-reject LOOM-MID-077; selects over phi/call/div results clean-reject LOOM-MID-024.
 5. **IOContinuation hardening gap** (Watchdog F3): hand-mutated .netir with out-of-order token chain can pass verifier+emitter with declared chain disagreeing with emitted runtime chain. Fail-closed for all real-source paths; runtime linearity preserved by construction. Out of scope for this increment.
 6. **IO-callee calls mid-chain in threaded regions** still clean-reject LOOM-BE-021 (pre-existing).
+
+---
+
+## Stage B Core 3 addendum (2026-12-29) — Full RefToWirePair: T& → (in,out) wire pairs
+
+Base: user commit `e0ac33f` (Core 2 Inc 3). Scope: full IR-level RefToWirePair transformation (architecture §5.3 steps 1-3) — surviving exclusive `T&` params become `(in, out)` wire pairs, `const T&` params become read-only borrows with zero output wire, call sites are updated, and ref-passing allocas are promoted to SSA. All work UNCOMMITTED pending user review. Raw logs: `artifacts/phase-3/core3/`.
+
+### Delivered
+
+**New file `src/middleend/RefToWirePair.{h,cpp}`** (~700 lines, modular per the kickoff modularity requirement — NOT in MiddleEndPipeline.cpp):
+- `computeRefInterfacePointers`: identifies pointer-typed LLVM values that are part of side-table-declared reference interfaces (ref param Arguments, their loads/stores, caller-side ref-passing allocas). Used to scope AllowedIRCheck's raw-pointer rejection (architecture §5.2: "the pointer rejection in this check must be scoped together with RefToWirePair").
+- `runRefToWirePairTransform`: the full LLVM IR transformation. For each function with surviving ref params (identified via side-table RefKind + IR ptr params):
+  - **Callee**: ptr param → value param of pointee type (inferred from load/store instructions); loads → param uses; stores → tracked out value; each `ret` returns a struct `{orig_ret, out...}` (or bare out type for single-out void-return).
+  - **Caller**: ptr call arg (alloca) → load of current value; call result struct → extractvalue + store-back; mem2reg promotes the alloca to SSA.
+  - **const T&**: value param, no output wire; stores clean-reject (LOOM-MID-061).
+  - Post-transform: fail-closed pointer-freedom check on affected functions only (LOOM-MID-064); LLVM IR verification.
+
+**Pipeline changes** (`MiddleEndPipeline.cpp`):
+- `g_RefInterfacePointers` file-scope set: populated after cleanup, consumed by `checkInstruction` (skips MID-021) and `runAllowedIRCheck` argument loop (skips MID-011) and the final type check in `checkInstruction`. Cleared after the transform.
+- `runRefToWirePairTransform` called at Step 4 (locked position, after the existing metadata-validation `runRefToWirePair`).
+- Middle-end lowering extended for RefToWirePair output shapes: `isRTWPReturnStruct` (flat scalar struct detection), `phaseANode` handles ExtractValueInst (resolves to Call node output wire via `ExtractValueMap`), InsertValueInst (skipped, traced at ReturnInst), struct-returning CallInst (records field types in `CallStructFieldTypes`); `assignOutputWires` creates N output wires for struct-returning Call nodes; `GetWireFor` resolves ExtractValueInst; `connectOperands` traces insertvalue chains at ReturnInst to wire individual fields.
+
+**Increment 1 scope** (clean-reject diagnostics for future increments):
+- Scalar pointee types only (aggregate pointees clean-reject, Core 4)
+- Single-BB callee bodies (multi-BB clean-reject LOOM-MID-065)
+- At most one store per exclusive ref param (LOOM-MID-062 otherwise)
+- Caller ref args must be allocas (reference forwarding clean-reject LOOM-MID-063)
+- const T& stores clean-reject (LOOM-MID-061)
+
+### Phase 2 expectation changes (2 files flipped, zero weakened)
+- `references_exclusive.cpp`: reject/MID-011 → **pass** (exclusive T& now lowers)
+- `references_readonly.cpp`: reject/MID-011 → **pass** (const T& now lowers)
+- All other 27 files unchanged (same pass/reject status, same diagnostic codes).
+
+### New Phase 3 differential tests (5 files, corpus 56→61)
+- `ref_mutation.cpp`: T& in-place mutation across noinline boundary (i32)
+- `ref_swap.cpp`: `void swap(int&, int&)` — multi-ref params, multi-result call
+- `ref_const.cpp`: const T& read-only borrows, two borrows of same object, caller-side δ
+- `ref_writeonly.cpp`: write-only T& (in wire erased with ε, zero spurious δ) + out param with separate return value
+- `ref_chain.cpp`: sequential chained T& calls, narrow i8 ref (zext invariant), f64 ref (vi:f64:fork/drop)
+
+### Verification (all executed 2026-12-29; logs in `artifacts/phase-3/core3/final/`)
+| Check | Result |
+|---|---|
+| `scripts/build.sh build-w1` | exit 0, 0 warnings |
+| ctest | **13/13** |
+| Phase 2 expectation gate | **29/29 PASS** (2 legitimate flips, 27 unchanged) |
+| Phase 3 differential corpus | **61/61 PASS, 131/131 argsets** (was 56/56, 120/120) |
+| Phase 3 negative gate | **5/5 PASS** |
+
+### Design decisions
+1. **LLVM IR-level transformation** (not net-lowering-level): matches architecture §5.3's description of RefToWirePair as a separate pass. The transformation produces struct returns + extractvalue/insertvalue, which the middle-end lowering handles by "seeing through" them to individual wires.
+2. **`inet::out<T>` NOT implemented**: not specified in `docs/00_LANGUAGE_SPEC.md` and not present in `include/inet/`. Per the kickoff's own condition ("only if specified in the spec"), it requires a spec §10 change first. Write-only `T&` IS covered by spec §5.1's exclusive-`T&` `(in,out)` contract — the write-only case naturally erases the `in` wire with ε (zero spurious δ, no dummy value).
+3. **AllowedIRCheck scoping preserves existing expectations**: functions whose ref-param analysis fails (aggregate pointees, unused params, reference forwarding) are silently skipped — their pointers are NOT exempted, so AllowedIRCheck rejects them with its original diagnostics. Zero weakened phase-2 entries.
+4. **BE-033 (IoToken params) assessed, not implemented**: explicit IoToken params across call boundaries conflict with the Core 1 implicit IO-threading model (VER-123 forbids token wires on Call nodes). Requires a spec-level interface model decision. Keep fail-closed.
+5. **BE-034 (multi-result calls) partially delivered**: struct-returning calls from RefToWirePair now lower to multi-output Call nodes end-to-end. The emitter's `buildTree(ResultWires)` and verifier's VER-141/142 already supported N-output calls (loop sub-nets used them).
+
+### Known limitations (honest record)
+1. **Multi-BB callees with ref params** clean-reject (LOOM-MID-065) — path-sensitive out-value tracking across BBs is a future increment.
+2. **Reference forwarding** (ref param passed directly as ref arg) clean-rejects — cross-function pointee type inference needed.
+3. **Multiple stores to one ref param** clean-reject (LOOM-MID-062).
+4. **Aggregate pointees** (struct/array/variant/unique_ptr refs) clean-reject — Core 4 scope.
+5. **Unused ref params** (no load/store through the pointer) clean-reject (LOOM-MID-066) — pointee type cannot be inferred from IR alone.
+6. **Ref params threaded across branch arms/loops/recursion** not yet supported — the structurer's live-in/live-out computation doesn't consult the side table for ref kinds.
+7. **BE-033 explicit IoToken params** not implemented (spec-level decision needed).
+8. **io_read_* out-params** (BE-022) still blocked — needs both RefToWirePair for the intrinsic's out-param and BE-033 for the IoToken param.
+
+---
+
+## Core 3 Watchdog round 1 + fixes (2026-12-30)
+
+**Round 1 verdict: FAIL** — full report: `artifacts/orchestration/reviews/core3-watchdog-round1.md`. The auditor found 2 CRITICAL silent miscompiles, 1 HIGH, 2 MEDIUM, 6 LOW. All gates were green but insufficient — only differential execution against native C++ caught the miscompiles.
+
+### Findings and fixes
+
+| ID | Sev | Finding | Fix | Verification |
+|---|---|---|---|---|
+| CRITICAL-1 | CRITICAL | Load-after-store through a ref param silently used the pre-call in-value (every load replaced by VMap[Arg], stores never updated what loads observe). Proven: `f(a,b){a=1;b=2;return a+b;}` → Loom 12 vs native 3. | `CurrentValue[Arg]` map tracks the current value per ref param, updated on each store, read on each load. Loads before any store read the in-value; loads after a store read the stored value. | `ref_storeload.cpp` regression test byte-exact vs native (`03 01 02 0a`); auditor's probe re-run byte-exact |
+| CRITICAL-2 | CRITICAL | Aliased exclusive refs `f(v,v)` silently miscompiled (store-backs in param order ≠ callee store order). Proven: `h(v,v,x,y){b=y;a=x;}` → Loom v=9 vs native v=5. The spec §5.2 alias lane exists but is not wired into emit_ir.py. | `transformCallSite` detects multiple ref args stripping to the same alloca with ≥1 exclusive → clean-reject LOOM-MID-067. Two read-only refs remain allowed (spec §5.2 row 3). | `ref_alias_reject.cpp` negative test (wired into run_phase3_negative.py); auditor's probe clean-rejects |
+| HIGH-1 | HIGH | All-constant multi-value return structs: IRBuilder's constant folder collapsed the insertvalue chain, ReturnInst tracing found 0 fields → malformed NetIR caught only by verifier (VER-141), false-rejecting in-scope code. | Use `InsertValueInst::Create` directly (no folding) instead of `IRBuilder::CreateInsertValue`. | `ref_constouts.cpp` regression test byte-exact vs native (`01 02 0a`) |
+| MEDIUM-1 | MEDIUM | Post-transform IR bypasses AllowedIRCheck (transform at Step 4, after Step 2 per locked order). | By design. Defense: post-transform pointer-freedom check (affected functions), verifyModule, lowering-time type checks, independent NetIRVerifier. Documented. | — |
+| MEDIUM-2 | MEDIUM | Reference forwarding rejects with MID-011/021, not the documented MID-063 (analysis fails first: no load/store through the forwarded param). | Header documentation corrected to match reality. Fail-closed either way. | — |
+| LOW-1 | LOW | `g_RefInterfacePointers` not cleared on Step-3 error path. | Added clear() to the runSingleIORootCheck error return. | Code reading |
+| LOW-2 | LOW | MID-063 diagnostic leaked the internal `.rtwp` temporary name. | Callee name stripped of `.rtwp` suffix in MID-063 and MID-067. | Code reading |
+| LOW-3 | LOW | Argument renaming bug: new params named "X.old" (name read after renaming). | Old name saved before renaming. | Code reading |
+| LOW-4 | LOW | Dead `TransformedNames` set. | Removed. | Code reading |
+| LOW-5 | LOW | Latent invoke/callbr erasure crash (missed call-site kinds → dangling use on erase). | `use_empty()` guard before `OldF->eraseFromParent()` → clean-reject LOOM-MID-068. | Code reading (latent; unreachable with -fno-exceptions) |
+| LOW-6 | LOW | Exemption broader than documented (all load/store/call users of ref-passing allocas). | Backstopped by MID-064 post-transform check (empirically verified by auditor). Documented. | — |
+
+### Post-fix gate totals
+- Build: exit 0, 0 warnings
+- ctest: **13/13**
+- Phase 2: **29/29 PASS** (zero expectation changes from round 1)
+- Phase 3: **63/63 PASS, 135/135 argsets** (was 61/61; +2 regression tests: ref_storeload, ref_constouts)
+- Negative: **6/6 PASS** (was 5/5; +1: ref_alias_reject)
+- New diagnostic codes: LOOM-MID-067 (aliased ref args), LOOM-MID-068 (residual uses on erasure)

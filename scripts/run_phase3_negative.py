@@ -50,6 +50,7 @@ NEGATIVE_TESTS = {
     "negative_io_start_in_loop.cpp": ["LOOM-MID-043"],
     "negative_degenerate_selfloop.cpp": ["LOOM-MID-083"],
     "select_unsafe_reject.cpp": ["LOOM-MID-024", "LOOM-MID-077"],
+    "ref_alias_reject.cpp": ["LOOM-MID-067"],
 }
 
 NEGATIVE_PATTERNS = ("negative_*.cpp", "*_reject.cpp")
@@ -112,16 +113,20 @@ def main() -> int:
             netir.unlink()  # stale artifact must not mask a write
         r = run([str(DRIVER), str(ll), str(st), "-o", str(netir)])
         diag = (r.stderr + r.stdout).strip()
-        code = re.search(r"LOOM-MID-\d+", diag)
+        # F2 fix (Watchdog round 2): check ALL LOOM-MID codes in the output,
+        # not just the first. Informational notes (e.g. LOOM-MID-050/051
+        # RefToWirePair plan notes) can fire before the actual error code;
+        # the first-code check let those notes mask what the test pins.
+        # Semantics: at least one expected code must appear in the output.
+        codes = re.findall(r"LOOM-MID-\d+", diag)
         problems = []
         if r.returncode != 1:
             problems.append(
                 f"rc={r.returncode} (expected exactly 1; a crash/signal "
                 f"is not a clean reject)")
-        if not code or code.group(0) not in expected:
+        if not any(c in expected for c in codes):
             problems.append(
-                f"diagnostic {code.group(0) if code else 'none'!r} not in "
-                f"expected {expected}")
+                f"no expected diagnostic in {expected}; found {codes}")
         if netir.exists():
             problems.append(".netir artifact written on rejection")
         if problems:
@@ -129,7 +134,8 @@ def main() -> int:
             print(f"  diag: {diag[:300]}")
             failed += 1
             continue
-        print(f"OK   {name} (clean-reject rc=1 {code.group(0)}, no artifact)")
+        matched = next(c for c in codes if c in expected)
+        print(f"OK   {name} (clean-reject rc=1 {matched}, no artifact)")
         passed += 1
 
     print(f"\nPhase 3 negative gate: {passed} PASS / {failed} FAIL / "
